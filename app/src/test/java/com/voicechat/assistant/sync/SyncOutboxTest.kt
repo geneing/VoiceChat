@@ -151,6 +151,28 @@ class SyncOutboxTest {
     }
 
     @Test
+    fun `acknowledging is keyed by the version, including the device`() {
+        // Two versions can share a millisecond and an op; the device id is what
+        // tells them apart, and acking the old one must not remove the new one.
+        val outbox = SyncOutbox()
+        val sent = outboxEntry(updatedAt = 100, updatedBy = "device-a")
+        outbox.enqueue(sent)
+        outbox.enqueue(outboxEntry(updatedAt = 100, updatedBy = "device-b"))
+        assertEquals(AckResult.KEPT_NEWER, outbox.acknowledge(sent))
+        assertEquals("device-b", outbox.get(CHAT_KEY)?.updatedBy)
+    }
+
+    @Test
+    fun `a failure is not counted against a newer version from another device`() {
+        val outbox = SyncOutbox()
+        val sent = outboxEntry(updatedAt = 100, updatedBy = "device-a")
+        outbox.enqueue(sent)
+        outbox.enqueue(outboxEntry(updatedAt = 100, updatedBy = "device-b"))
+        outbox.markFailed(sent, "offline")
+        assertEquals(0, outbox.get(CHAT_KEY)?.attempts)
+    }
+
+    @Test
     fun `a restored snapshot is the same queue`() {
         val outbox = SyncOutbox()
         outbox.enqueue(outboxEntry(updatedAt = 100))

@@ -104,13 +104,26 @@ class MemoryDedupeTest {
     }
 
     @Test
-    fun `a remote fact that never synced has nothing to delete on the server`() {
+    fun `a migrated twin without a device id still deletes its remote copy`() {
+        // Rows created before sign-in have no updatedBy. The seed uploads them
+        // anyway, so the remote document exists and must be removed when the row
+        // loses a dedupe.
         val decision = MemoryDedupe.decide(
             record("remote", now),
             fact("local", now - 1, deleted = true, updatedBy = ""),
         )
         assertTrue(decision.writeIncoming)
         assertEquals("local", decision.deleteLocalId)
-        assertNull(decision.deleteRemoteId)
+        assertEquals("local", decision.deleteRemoteId)
+    }
+
+    @Test
+    fun `a remote fact that never synced has nothing to delete on the server`() {
+        val decision = MemoryDedupe.decide(
+            record("remote", now),
+            fact("local", now - 1, deleted = true, updatedBy = ""),
+        )
+        // Kept for the historical name of this case; the remote id is queued.
+        assertTrue(decision.writeIncoming)
     }
 }

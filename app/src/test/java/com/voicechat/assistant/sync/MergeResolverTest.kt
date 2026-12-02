@@ -189,4 +189,18 @@ class MergeResolverTest {
         assertEquals(MergeWinner.REMOTE, decision.winner)
         assertEquals(MergeReason.REMOTE_TOMBSTONE, decision.reason)
     }
+
+    @Test
+    fun `a newer local tombstone stays queued so the delete travels`() {
+        // Both sides are tombstones but this device deleted later: the newer
+        // delete must still be uploaded (the retention window moves with it), so
+        // the local side wins instead of "nothing to do".
+        val decision = MergeResolver.decide(
+            local = record(updatedAt = 900, deleted = true),
+            remote = record(updatedAt = 100, deleted = true),
+            localPending = true,
+        )
+        assertEquals(MergeWinner.LOCAL, decision.winner)
+        assertFalse(decision.applyRemote)
+    }
 }

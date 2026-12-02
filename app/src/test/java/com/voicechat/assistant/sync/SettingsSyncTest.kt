@@ -64,6 +64,28 @@ class SettingsSyncTest {
     }
 
     @Test
+    fun `applying remote fields touches only those fields`() {
+        // The repository writes the result inside the DataStore edit; a value that
+        // is not in the map (the API key, a setting changed in that window) must
+        // survive untouched.
+        val before = AppSettings().copy(
+            voice = "herm",
+            apiKeyOverride = "typed-on-this-device",
+            instructions = "keep my prompt",
+        )
+        val after = SettingsSync.applyFields(before, mapOf("voice" to "zach"))
+        assertEquals("zach", after.voice)
+        assertEquals("typed-on-this-device", after.apiKeyOverride)
+        assertEquals("keep my prompt", after.instructions)
+    }
+
+    @Test
+    fun `an unknown wire name in a remote batch is ignored`() {
+        val before = AppSettings()
+        assertEquals(before, SettingsSync.applyFields(before, mapOf("navigation_bar" to "blue")))
+    }
+
+    @Test
     fun `a value out of range is clamped, not rejected`() {
         val applied = SettingsSync.apply(AppSettings(), SyncedPreference.VAD_THRESHOLD, "9.5")
         assertEquals(1f, applied.vadThreshold, 0.0001f)

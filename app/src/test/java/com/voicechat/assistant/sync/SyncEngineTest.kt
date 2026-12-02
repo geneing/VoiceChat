@@ -22,12 +22,17 @@ class SyncEngineTest {
         val writes = mutableListOf<SyncKey>()
         val purged = mutableListOf<SyncKey>()
         var failure: SyncRemoteException? = null
+        /** Per-record rejection, e.g. a document the server will never accept. */
+        val rejected = mutableSetOf<SyncKey>()
         var onWrite: ((OutboxEntry) -> Unit)? = null
         private var serverClock = 1_000L
 
         override suspend fun write(entry: OutboxEntry): Long {
             onWrite?.invoke(entry)
             failure?.let { throw it }
+            if (entry.key in rejected) {
+                throw SyncRemoteException("this document is not accepted", retryable = false)
+            }
             writes += entry.key
             val time = ++serverClock
             documents[entry.key] = SyncRecord(
@@ -80,6 +85,16 @@ class SyncEngineTest {
             .sortedBy { it.updatedAt }
             .take(limit)
 
+        /** The purge asks for tombstones directly, so live rows cannot starve it. */
+        override suspend fun tombstones(
+            collection: SyncCollection,
+            mode: ConversationMode?,
+            limit: Int,
+        ): List<SyncRecord> = rows.values
+            .filter { it.key.collection == collection && it.key.mode == mode && it.deleted }
+            .sortedBy { it.updatedAt }
+            .take(limit)
+
         override suspend fun purge(key: SyncKey) {
             rows.remove(key)
             purged += key
@@ -109,7 +124,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun `flush stops at the first failure and keeps the queue`() = runTest {
+    fun `flush stops at the first retryable failure and keeps the queue`() = runTest {
         val remote = FakeRemote().apply { failure = SyncRemoteException("offline") }
         val outbox = SyncOutbox()
         outbox.enqueue(outboxEntry(key = CHAT_KEY, updatedAt = 100))
@@ -258,6 +273,44 @@ class SyncEngineTest {
 
         assertEquals(0, report.purged)
         assertTrue(local.rows.containsKey(CHAT_KEY))
+    }
+
+    @Test
+    fun `a rejected entry is skipped so later uploads still run`() = runTest {
+        // One document the server will never take (a message over the length cap)
+        // must not block every later change behind it.
+        val remote = FakeRemote().apply { rejected += CHAT_KEY }
+        val outbox = SyncOutbox()
+        outbox.enqueue(outboxEntry(key = CHAT_KEY, updatedAt = 100))
+        outbox.enqueue(outboxEntry(key = MESSAGE_KEY, updatedAt = 200))
+        val report = engine(remote = remote, outbox = outbox).flush()
+
+        assertEquals(1, report.skipped)
+        assertEquals(0, report.failed)
+        assertEquals(listOf(MESSAGE_KEY), remote.writes)
+        assertEquals(1, outbox.get(CHAT_KEY)?.attempts)
+        assertNotNull("the rejected entry stays visible instead of vanishing", outbox.get(CHAT_KEY))
+    }
+
+    @Test
+    fun `purge finds a tombstone behind a page of live rows`() = runTest {
+        // The purge used to ask for the oldest 200 rows, which are live ones, so
+        // the tombstone was never reached.
+        val fixedNow = 1_000_000L
+        val remote = FakeRemote()
+        val local = FakeLocal()
+        local.rows[CHAT_KEY] = record(updatedAt = fixedNow - 5_000, deleted = true)
+        repeat(300) { index ->
+            local.rows[SyncKey.record(SyncCollection.CHATS, mode, "live-$index")] =
+                record(updatedAt = fixedNow - 10_000 + index)
+        }
+        val devices = listOf(DevicePresence("device-b", registeredAt = 1, lastSeenAt = fixedNow))
+
+        val report = engine(remote = remote, local = local, now = { fixedNow })
+            .purgeTombstones(SyncCollection.CHATS, mode, devices, limit = 200)
+
+        assertEquals(1, report.purged)
+        assertEquals(listOf(CHAT_KEY), remote.purged)
     }
 
     @Test
