@@ -4,38 +4,35 @@ import com.voicechat.assistant.data.db.MemoryFactEntity
 import com.voicechat.assistant.memory.MemoryEviction
 import com.voicechat.assistant.sync.PreferenceValue
 import com.voicechat.assistant.sync.SyncCollection
-import com.voicechat.assistant.sync.SyncKey
-import com.voicechat.assistant.sync.SyncRecord
-import com.voicechat.assistant.sync.VersionStamp
 import com.voicechat.assistant.tutor.ConversationMode
-import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The pieces of the coordinator that can be decided without Firebase: the seed,
- * the recorder gate, the eviction choice and the per-cycle report.
+ * The pieces of the coordinator that can be decided without Firebase: the account
+ * switch, the recorder gate, the eviction choice and the per-cycle report.
  */
 class SyncCoordinatorPolicyTest {
 
-    private fun record(id: String, updatedAt: Long): SyncRecord = SyncRecord(
-        key = SyncKey.record(SyncCollection.CHATS, ConversationMode.ASSISTANT, id),
-        stamp = VersionStamp(updatedAt, "device-a"),
-        payload = JsonObject(emptyMap()),
-    )
-
     @Test
-    fun `the seed queues every local row on the first sign-in`() {
-        val rows = listOf(record("a", 10), record("b", 20))
-        assertEquals(rows, SyncSeed.rowsToQueue(rows, cursor = 0))
+    fun `the first account on a device needs no confirmation`() {
+        assertFalse(AccountSwitch.needsConfirmation(lastUid = "", uid = "uid-1"))
+        assertFalse("a device that never signed in asks nothing", AccountSwitch.needsConfirmation(null, "uid-1"))
     }
 
     @Test
-    fun `a later sign-in only seeds what was written while signed out`() {
-        val rows = listOf(record("old", 10), record("new", 30))
-        assertEquals(listOf("new"), SyncSeed.rowsToQueue(rows, cursor = 20).map { it.key.recordId })
+    fun `a different account must be confirmed before the library is uploaded`() {
+        assertTrue(AccountSwitch.needsConfirmation(lastUid = "uid-1", uid = "uid-2"))
+        assertFalse(AccountSwitch.needsConfirmation(lastUid = "uid-1", uid = "uid-1"))
+    }
+
+    @Test
+    fun `the confirmation names the account that would receive the data`() {
+        val message = CloudSyncMessages.confirmSeedMessage("alice@example.com", "Alice")
+        assertTrue(message.contains("alice@example.com"))
+        assertTrue(message.contains("chats and memory"))
     }
 
     @Test

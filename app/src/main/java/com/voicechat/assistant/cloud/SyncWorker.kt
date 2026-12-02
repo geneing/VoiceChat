@@ -37,15 +37,22 @@ class SyncWorker(
                 SyncRunResult.Failure(error.message ?: "sync failed", retryable = true)
             }
         val failure = result as? SyncRunResult.Failure
-        return when (
-            SyncWorkerPolicy.decide(
-                configured = cloud.isSignInReady,
-                signedIn = cloud.isSignedInNow,
-                error = failure?.message,
-                retryable = failure?.retryable == true,
-            )
-        ) {
-            WorkerOutcome.SUCCESS -> Result.success()
+        val outcome = SyncWorkerPolicy.decide(
+            configured = cloud.isSignInReady,
+            signedIn = cloud.isSignedInNow,
+            error = failure?.message,
+            retryable = failure?.retryable == true,
+        )
+        return when (outcome) {
+            WorkerOutcome.SUCCESS ->
+                // A change made during the run (or a rejected entry) is still
+                // queued. Enqueueing another worker from inside this one is a no-op
+                // while it runs, so ask WorkManager for an attempt instead.
+                if (result == SyncRunResult.Success && cloud.pendingCount() > 0) {
+                    Result.retry()
+                } else {
+                    Result.success()
+                }
             WorkerOutcome.RETRY -> Result.retry()
             WorkerOutcome.GIVE_UP -> Result.failure()
         }

@@ -721,6 +721,14 @@ class AppViewModel(application: Application) :
         }
     }
 
+    /** The user accepted that this device's library goes to the newly signed-in account. */
+    fun confirmCloudSeed() {
+        scope.launch {
+            container.cloudSync.confirmAccountSeed()
+            _cloudMessage.value = null
+        }
+    }
+
     fun renameCloudDevice(name: String) {
         scope.launch { container.cloudSync.renameDevice(name) }
     }
@@ -734,6 +742,8 @@ class AppViewModel(application: Application) :
                     _cloudMessage.value = com.voicechat.assistant.cloud.CloudSyncMessages.NOT_CONFIGURED
                 com.voicechat.assistant.cloud.SyncRunResult.SignedOut ->
                     _cloudMessage.value = "Sign in first."
+                com.voicechat.assistant.cloud.SyncRunResult.AwaitingConfirmation ->
+                    _cloudMessage.value = "Confirm which account should receive this device's data."
                 else -> _cloudMessage.value = null
             }
         }

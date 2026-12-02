@@ -145,18 +145,31 @@ object AccountPresence {
 }
 
 /**
+ * Decides whether signing in needs an explicit confirmation before the local
+ * library is uploaded.
+ *
+ * The seed is per account, so signing into a *different* account uploads this
+ * device's chats and memory into it. That is the right behaviour for a backup, but
+ * it must never happen silently: the user is told which account will receive the
+ * data and confirms it. The first account this device ever uses needs no prompt —
+ * there is nothing to leak from a previous account.
+ */
+object AccountSwitch {
+
+    fun needsConfirmation(lastUid: String?, uid: String): Boolean =
+        !lastUid.isNullOrBlank() && lastUid != uid
+}
+
+/**
  * The seed: the first cycle for an account uploads everything this device already
  * has, and a later sign-in re-uploads whatever was written while signed out.
  *
  * `cursor` is the newest local `updatedAt` already seeded for this account (0 for
- * a new account). Rows and settings newer than it are queued; settings the
- * account has never seen are queued too, because their local stamps may predate
- * the cursor.
+ * a new account). The row walk itself lives in [SyncSeeder], which pages forward
+ * from that cursor. Settings the account has never seen are queued as well,
+ * because their local stamps may predate the cursor.
  */
 object SyncSeed {
-
-    fun rowsToQueue(rows: List<com.voicechat.assistant.sync.SyncRecord>, cursor: Long):
-        List<com.voicechat.assistant.sync.SyncRecord> = rows.filter { it.updatedAt > cursor }
 
     fun settingsToQueue(
         localSnapshot: Map<String, String>,

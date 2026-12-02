@@ -58,6 +58,7 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         val lastSyncKey = stringPreferencesKey("last_sync_at")
         val seededUidKey = stringPreferencesKey("seeded_uid")
         val seededUntilKey = stringPreferencesKey("seeded_until")
+        val lastUidKey = stringPreferencesKey("last_uid")
     }
 
     val state: Flow<CloudState> = data.data.map { prefs ->
@@ -129,6 +130,13 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
     suspend fun seedCursor(uid: String): Long {
         val prefs = data.data.first()
         return if (prefs[seededUidKey] == uid) prefs[seededUntilKey]?.toLongOrNull() ?: 0L else 0L
+    }
+
+    /** The last account this device used, so a different one can be confirmed first. */
+    suspend fun lastUid(): String = data.data.first()[lastUidKey].orEmpty()
+
+    suspend fun setLastUid(uid: String) {
+        data.edit { it[lastUidKey] = uid }
     }
 
     suspend fun markSeeded(uid: String, until: Long) {

@@ -81,6 +81,27 @@ fun CloudSyncSection(viewModel: AppViewModel) {
                         )
                     }
 
+                    CloudSyncState.AWAITING_CONFIRMATION -> {
+                        Text(
+                            status.message ?: "",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            "You are signed in as a different Google account than this " +
+                                "device last used. Nothing is uploaded until you choose.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = viewModel::confirmCloudSeed, enabled = !busy) {
+                                Text("Upload and continue")
+                            }
+                            OutlinedButton(onClick = viewModel::signOutCloud, enabled = !busy) {
+                                Text("Sign out")
+                            }
+                        }
+                    }
+
                     CloudSyncState.SIGNED_OUT -> {
                         Text(
                             "Not signed in. Signing in backs up this device and keeps " +

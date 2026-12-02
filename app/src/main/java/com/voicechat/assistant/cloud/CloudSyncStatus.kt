@@ -23,6 +23,9 @@ enum class CloudSyncState {
     /** Firebase is wired up and Google Sign-In is usable; nobody is signed in yet. */
     SIGNED_OUT,
 
+    /** A different account than the last one is signed in; the local library waits for the user's OK. */
+    AWAITING_CONFIRMATION,
+
     /** Signed in, idle. */
     READY,
 
@@ -91,6 +94,13 @@ object CloudSyncMessages {
     }
 
     /** A sync failure that is not a sign-in problem. */
+    /** Says exactly which account would receive this device's chats and memory. */
+    fun confirmSeedMessage(email: String?, displayName: String?): String {
+        val who = email ?: displayName ?: "this account"
+        return "This will upload this device's chats and memory to $who. " +
+            "Anything already in that account stays there and is merged in."
+    }
+
     fun forSyncError(detail: String?): String = when {
         detail.isNullOrBlank() -> "Cloud sync could not reach the server."
         else -> "Cloud sync could not reach the server. $detail"
