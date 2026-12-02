@@ -1,6 +1,7 @@
 package com.voicechat.assistant
 
 import android.content.Context
+import com.voicechat.assistant.cloud.CloudSyncAvailability
 import com.voicechat.assistant.core.IssueReportStore
 import com.voicechat.assistant.data.attachments.AttachmentManager
 import com.voicechat.assistant.data.db.AppDatabase
@@ -29,6 +30,9 @@ class AppContainer(context: Context) {
     val chats: ChatRepository by lazy { ChatRepository(database) }
 
     val settings: SettingsRepository by lazy { SettingsRepository(appContext) }
+
+    /** Whether this build can sync at all; answers without initialising Firebase. */
+    val cloudSync: CloudSyncAvailability by lazy { CloudSyncAvailability() }
 
     val attachments: AttachmentManager by lazy { AttachmentManager(appContext) }
 

@@ -24,6 +24,7 @@ enum class LogCategory {
     COST,
     UI,
     DB,
+    SYNC,
 }
 
 enum class LogLevel(val priority: Int) {

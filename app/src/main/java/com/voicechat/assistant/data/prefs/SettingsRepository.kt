@@ -210,6 +210,21 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
+     * Installs that stored their debug categories before the `SYNC` category
+     * existed would silently drop cloud-sync logging, so add it once.
+     */
+    suspend fun applySyncLogMigration() {
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.syncLogMigrated] == true) return@edit
+            val stored = prefs[Keys.debugCategories]
+            if (stored != null) {
+                prefs[Keys.debugCategories] = stored + LogCategory.SYNC.name
+            }
+            prefs[Keys.syncLogMigrated] = true
+        }
+    }
+
+    /**
      * Moves an install off the previous VAD trigger default. Only a value that
      * still equals the old default is replaced, so a threshold the user tuned
      * is left alone. The prompt is owned by [applyPromptMigration] now.
@@ -352,6 +367,7 @@ class SettingsRepository(private val context: Context) {
         val memoryEnabled = booleanPreferencesKey("memory_enabled")
         val memoryPerTurn = booleanPreferencesKey("memory_per_turn")
         val memoryLogMigrated = booleanPreferencesKey("memory_log_migrated")
+        val syncLogMigrated = booleanPreferencesKey("sync_log_migrated")
         val priceIn = doublePreferencesKey("price_input_per_million")
         val priceOut = doublePreferencesKey("price_output_per_million")
         val handoffEnabled = booleanPreferencesKey("handoff_enabled")

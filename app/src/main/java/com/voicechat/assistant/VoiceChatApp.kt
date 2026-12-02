@@ -2,6 +2,7 @@ package com.voicechat.assistant
 
 import android.app.Application
 import com.voicechat.assistant.core.AppLog
+import com.voicechat.assistant.core.LogCategory
 import com.voicechat.assistant.core.PromptCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,11 +23,14 @@ class VoiceChatApp : Application() {
         // single small file and the defaults of AppSettings come from it.
         PromptCatalog.attach(this)
         container = AppContainer(this)
+        val cloud = container.cloudSync.status()
+        AppLog.info(LogCategory.SYNC, "Cloud sync: ${cloud.state.name.lowercase()}", cloud.message)
         appScope.launch {
             container.settings.applyPromptMigration()
             container.settings.applySearchDefaultMigration()
             container.settings.applyHandoffLogMigration()
             container.settings.applyMemoryLogMigration()
+            container.settings.applySyncLogMigration()
             container.settings.applyConversationDefaultsMigration()
         }
     }
