@@ -565,17 +565,22 @@ feature existed: no Firestore traffic, no required setup, no crash.
   upload (each write is a transaction that re-applies the merge), then witnessed
   tombstones. Firestore listeners reuse `SyncEngine.apply`, so a live change
   behaves exactly like a catch-up pull.
-- **The seed** (`SyncSeeder` + `seededCursors` in `cloud_sync_state`, one per
-  uid) uploads everything the device already had on the first sign-in, and
-  whatever was written while signed out on a later one. It pages forward with a
-  `(updatedAt, id)` keyset, so a library larger than a batch is walked completely
-  and a run of rows sharing one millisecond is not cut in half. It does **not**
-  advance the cursor when the queue gate is closed (a worker that beats the auth
-  listener), and a **full outbox stops the walk** with the cursor on the last
-  accepted row, so the next cycle resumes there — a library over the 5 000-entry
-  cap finishes across cycles, not in one run. The recorders only queue while a
-  configured account is signed in, which is what keeps a signed-out install
-  identical to the old app.
+- **The seed** (`SyncSeeder` + `seededCursors` in `cloud_sync_state`) uploads
+  everything the device already had on the first sign-in, and whatever was written
+  while signed out on a later one. It pages forward with a `(updatedAt, id)`
+  keyset in **one cursor per collection and mode** — chats, messages and memory of
+  each mode, the tutor record and settings — because a single position carried
+  between collections skipped everything after chats: a chat and its last message
+  share a stamp, so the messages walk started at the top of the library and
+  returned nothing. A library larger than a batch is walked completely and a run
+  of rows sharing one millisecond is not cut in half. The retired single cursor
+  (`seeded_uid`/`seeded_until`) is read once and seeds every collection from it.
+  The seed does **not** advance when the queue gate is closed (a worker that beats
+  the auth listener), and a **full outbox stops the walk** with the cursor on the
+  last accepted row, so the next cycle resumes there — a library over the
+  5 000-entry cap finishes across cycles, not in one run. The recorders only queue
+  while a configured account is signed in, which is what keeps a signed-out
+  install identical to the old app.
 - **A different account asks first** (`AccountSwitch`, `lastUid` in
   `cloud_sync_state`): the seed is per account, so signing into another Google
   account would upload this device's chats and memory into it. Settings shows

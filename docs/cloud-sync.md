@@ -341,12 +341,19 @@ under one mutex; the engine talks to it through `OutboxGateway`. The rules:
   person's changes into another account would be a data leak. Local rows stay.
 - **Seeding.** With the queue closed while signed out, a queue entry alone cannot
   describe the library. `SyncSeeder` closes the gap: it pages **forward** with a
-  `(updatedAt, id)` keyset from the account's cursor (`seededCursors` in
-  `cloud_sync_state`, one per uid), so a library larger than one batch is walked
-  completely and a run of rows that share one millisecond (a deleted 600-message
-  chat) is not cut in half. Settings the account has never seen are queued too.
-  The cursor is kept per account across sign-out, so switching back resumes instead
-  of re-uploading everything.
+  `(updatedAt, id)` keyset, so a library larger than one batch is walked completely
+  and a run of rows that share one millisecond (a deleted 600-message chat) is not
+  cut in half.
+  - **One cursor per collection and mode** (`SeedCursors` in `cloud_sync_state`,
+    keyed by uid): chats, messages and memory of each mode, the tutor record and
+    the settings document. A single position cannot describe a library — chats and
+    their messages are written together, so carrying the chat position into the
+    messages walk started it past its own rows and skipped everything after chats.
+  - Settings the account has never seen are queued too. The cursors are kept per
+    account across sign-out, so switching back resumes instead of re-uploading
+    everything. A build that stored the retired single position
+    (`seeded_uid`/`seeded_until`) starts every collection from it instead of
+    walking from zero again.
   - If the queue gate is closed (a worker that wins the race against the auth
     listener) the seed queues nothing and the cursor is **not** moved.
   - If the outbox is full (5 000 entries) the walk **stops** and the cursor moves

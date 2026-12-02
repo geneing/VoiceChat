@@ -11,6 +11,10 @@ package com.voicechat.assistant.sync
  * could parse, so neither is a silent no-op: [SyncRecorder] logs when a cap fires,
  * with the record id, and a tutor record over its cap is not queued at all.
  *
+ * The numbers are **characters** (Kotlin string length); Firestore's document
+ * limit is 1 MiB of **bytes**, which a UTF-8 character can use up to four of. The
+ * caps below stay far under that even for emoji and CJK text.
+ *
  * Keep in step with `docs/firestore.rules`.
  */
 object SyncLimits {
