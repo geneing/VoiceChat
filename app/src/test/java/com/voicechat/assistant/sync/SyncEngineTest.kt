@@ -293,6 +293,24 @@ class SyncEngineTest {
     }
 
     @Test
+    fun `purge is abandoned when the device list could not be read`() = runTest {
+        // An unreadable list is not an empty one: an offline device could still
+        // hold the row and re-upload it.
+        val fixedNow = 1_000_000L
+        val remote = FakeRemote()
+        val local = FakeLocal()
+        local.rows[CHAT_KEY] = record(updatedAt = fixedNow - 1_000, deleted = true)
+
+        val report = engine(remote = remote, local = local, now = { fixedNow })
+            .purgeTombstones(SyncCollection.CHATS, mode, devices = null)
+
+        assertTrue(report.skipped)
+        assertEquals(0, report.purged)
+        assertTrue(remote.purged.isEmpty())
+        assertTrue(local.rows.containsKey(CHAT_KEY))
+    }
+
+    @Test
     fun `purge finds a tombstone behind a page of live rows`() = runTest {
         // The purge used to ask for the oldest 200 rows, which are live ones, so
         // the tombstone was never reached.
