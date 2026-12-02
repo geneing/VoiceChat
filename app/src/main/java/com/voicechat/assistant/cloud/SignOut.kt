@@ -58,6 +58,31 @@ object SignOut {
         return current
     }
 
+    /**
+     * A different account is signing in while the previous account's queue still has
+     * entries: a sign-out that was killed between its cursor rewind and its drain
+     * leaves exactly that residue, with the previous cursors already past those
+     * rows. Clearing the queue to keep it out of the new account must therefore
+     * rewind the **previous** account's cursors first, or its rows are lost with
+     * nothing pointing at them. No new state is involved: this is the same rewind,
+     * applied because the drain that would normally justify it never happened.
+     */
+    suspend fun discardPreviousResidue(
+        previousUid: String?,
+        cursors: SeedCursors,
+        snapshot: suspend () -> List<OutboxEntry>,
+        persist: suspend (SeedCursors) -> Unit,
+        clear: suspend () -> Unit,
+    ) {
+        if (!previousUid.isNullOrBlank()) {
+            val residue = snapshot()
+            if (residue.isNotEmpty()) {
+                persist(rewoundCursors(cursors, residue))
+            }
+        }
+        clear()
+    }
+
     fun rewoundCursors(cursors: SeedCursors, discarded: List<OutboxEntry>): SeedCursors {
         // The earliest discarded row per collection is the one to resume before.
         val earliest = mutableMapOf<Pair<com.voicechat.assistant.tutor.ConversationMode?, com.voicechat.assistant.sync.SyncCollection>, Long>()

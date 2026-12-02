@@ -314,6 +314,10 @@ class CloudSyncService(
                     persist = { cursors -> state.applySignOut(uid, cursors) },
                 )
             } else {
+                // No account was signed in (defensive; the UI cannot reach sign-out
+                // without one), so there is no uid to rewind: the queue is dropped
+                // as-is. Nothing points at those rows either, so this path is only
+                // safe because the recorder gate refused to queue without an account.
                 outbox.clear()
                 null
             }
@@ -733,9 +737,18 @@ class CloudSyncService(
             //
             // Anything still queued belongs to the previous account (a sign-out that
             // was killed between rewinding the cursors and draining the queue leaves
-            // it behind). It must never be uploaded into this one; the rewound
-            // cursors bring those rows back if the previous account signs in again.
-            outbox.clear()
+            // it behind). It must never be uploaded into this one, and clearing it
+            // must rewind the previous account's cursors first: the killed drain
+            // never got to do that, so without this rewind those rows are lost with
+            // nothing pointing at them. The rewound cursors bring them back if the
+            // previous account signs in again.
+            SignOut.discardPreviousResidue(
+                previousUid = lastUid,
+                cursors = if (lastUid.isBlank()) SeedCursors.EMPTY else state.seedCursors(lastUid),
+                snapshot = { outbox.snapshot() },
+                persist = { cursors -> state.applySignOut(lastUid, cursors) },
+                clear = { outbox.clear() },
+            )
             _pendingAccount.value = account
             _status.value = CloudSyncStatus(
                 state = CloudSyncState.AWAITING_CONFIRMATION,

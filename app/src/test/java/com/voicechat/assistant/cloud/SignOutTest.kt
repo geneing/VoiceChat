@@ -164,6 +164,56 @@ class SignOutTest {
         assertEquals("the queue is untouched", rows.size, queue.size)
     }
 
+    /**
+     * The killed sign-out leaves the previous account's queue with its cursors
+     * already past those rows. When a different account then signs in and the
+     * residue is cleared, the previous cursors must be rewound first, or the rows
+     * are lost with nothing pointing at them. With the old code (clear only) the
+     * cursors stay ahead.
+     */
+    @Test
+    fun `a different account rewinds the previous cursors before clearing the residue`() = runTest {
+        val residue = (7..10).map { entry(SyncCollection.CHATS, "chat-%02d".format(it), it.toLong()) }
+        val previousCursors = SeedCursors.EMPTY
+            .with(ConversationMode.ASSISTANT, SyncCollection.CHATS, SeedCursor(10, "chat-10"))
+        var persisted = previousCursors
+        var cleared = false
+
+        SignOut.discardPreviousResidue(
+            previousUid = "uid-a",
+            cursors = previousCursors,
+            snapshot = { residue },
+            persist = { persisted = it },
+            clear = { cleared = true },
+        )
+
+        assertTrue("the residue must be cleared out of the new account", cleared)
+        residue.forEach { row ->
+            assertFalse(
+                "the previous account's cursor must not skip ${row.key.recordId}",
+                persisted.get(ConversationMode.ASSISTANT, SyncCollection.CHATS)
+                    .covers(row.updatedAt, row.key.recordId),
+            )
+        }
+    }
+
+    @Test
+    fun `the first account on a device clears an empty residue without a rewind`() = runTest {
+        var persisted: SeedCursors? = null
+        var cleared = false
+
+        SignOut.discardPreviousResidue(
+            previousUid = "",
+            cursors = SeedCursors.EMPTY,
+            snapshot = { emptyList() },
+            persist = { persisted = it },
+            clear = { cleared = true },
+        )
+
+        assertTrue(cleared)
+        assertEquals("no previous account, nothing to rewind", null, persisted)
+    }
+
     @Test
     fun `an empty queue leaves every cursor where it was`() {
         val cursors = SeedCursors.EMPTY
