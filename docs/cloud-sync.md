@@ -41,6 +41,10 @@ users/{uid}/modes/{mode}/...      mode-scoped data
 database and the tutor database logically separate on the server, exactly as
 `voicechat.db` and `spanish-tutor.db` are separate locally.
 
+Every path must have an **even** number of segments, because that is what makes it
+a Firestore document reference. The tutor record is `…/tutor_progress/state` for
+that reason: `…/tutor_progress` (five segments) throws at runtime.
+
 **Devices** are records inside the account:
 
 ```jsonc
@@ -82,7 +86,7 @@ users/{uid}/settings/state                                   (1 document)
 users/{uid}/modes/{mode}/chats/{chatId}
 users/{uid}/modes/{mode}/messages/{messageId}
 users/{uid}/modes/{mode}/memory/{factId}
-users/{uid}/modes/{mode}/tutor_progress                      (1 document)
+users/{uid}/modes/{mode}/tutor_progress/state                (1 document)
 ```
 
 Ids are the existing local UUID primary keys. Messages are a flat collection per
@@ -318,6 +322,22 @@ under one mutex; the engine talks to it through `OutboxGateway`. The rules:
   uploads it.
 - **Sign-out clears the queue**: it belongs to the account, and uploading one
   person's changes into another account would be a data leak. Local rows stay.
+- **Seeding.** With the queue closed while signed out, a queue entry alone cannot
+  describe the library. `SyncSeeder` closes the gap: it pages **forward** from the
+  account's seed cursor (`seededUid`/`seededUntil` in `cloud_sync_state`) with
+  `updatedAfter(since, limit)`, moving `since` to the last row of each page and
+  stopping on a short page, so a library larger than one batch is uploaded
+  completely. Settings the account has never seen are queued too. The cursor is
+  kept across sign-out, so a sign-in/sign-out cycle does not re-upload everything.
+  If the queue gate is closed (a worker that wins the race against the auth
+  listener) the seed queues nothing and the cursor is **not** moved.
+- **A different account asks first.** The seed is per account, so a different
+  Google account on the same device would receive this device's chats and memory.
+  That is right for a backup but never silent: when the UID differs from the last
+  one this device used, Settings shows "This will upload this device's chats and
+  memory to <email>" and nothing is seeded or uploaded until the user confirms (or
+  signs out). The first account a device ever uses asks nothing, and a
+  confirmation is remembered per account.
 
 ---
 
@@ -340,7 +360,10 @@ pull settings, pull tutor progress, pull chats → messages → memory for both 
 outbox, then purge witnessed tombstones.
 
 After the cycle, anything still queued (a change made during the run, or a
-rejected document) schedules one more one-shot run.
+rejected document) is picked up by the **worker**: it asks WorkManager for another
+attempt (`Result.retry()`) when the outbox is not empty. Enqueueing a second
+unique work request from inside the running one would be a no-op with
+`ExistingWorkPolicy.KEEP`, which is why the retry is expressed that way.
 
 Firestore listeners are registered on sign-in for every collection of both modes,
 the settings document and the tutor record; they apply through the same
@@ -368,16 +391,20 @@ hash) and a web client (`client_type` 3, which generates
 
 | Failure | Message | Retried |
 | --- | --- | --- |
-| `PERMISSION_DENIED` | "…Firestore refuses access. Publish the security rules (docs/firestore.rules)…" | no |
-| `UNAUTHENTICATED` | "Your Google sign-in is no longer valid. Sign out and sign in again." | no |
+| `PERMISSION_DENIED` (the account may not write) | "…Firestore refuses access. Publish the security rules (docs/firestore.rules)…" | no — the batch aborts and the message is shown |
+| `UNAUTHENTICATED` (stale token) | "Your Google sign-in is no longer valid. Sign out and sign in again." | no — same abort |
 | no Google account | "No Google account is available on this device…" | — |
 | sign-in cancelled | "Sign-in cancelled." | — |
 | `UNAVAILABLE`/timeouts | "Cloud sync could not reach the server…" | yes (worker backoff) |
-| a document the server rejects (e.g. a message over 20 000 chars) | the entry is skipped and counted (`FlushReport.skipped`), the rest of the batch still uploads | no |
+| one document the server rejects (`INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, an unreadable payload) | the entry is skipped and counted (`FlushReport.skipped`), the rest of the batch still uploads | no |
 
-A retryable failure stops the batch (the network is down); a non-retryable one
-skips only that entry, counts it, and increments its `attempts` so it is visible
-instead of silently disappearing.
+The three kinds are deliberately different, because treating them alike loses
+messages: a permission denial skipped like a bad document would report success
+while nothing uploads, and a single rejected document aborting the batch would
+block every later change. `SyncRemoteFailure` carries the kind, `flush` acts on it,
+and the text caps in `SyncLimits` (message 20 000, memory text 1 000, keywords
+2 000, title 500, tutor JSON 200 000) stop an over-long value from being a rejected
+document at all.
 
 The worker maps these to `Result.success()`/`retry()`/`failure()` through
 `SyncWorkerPolicy`, so a rules problem does not spin a retry loop.
@@ -423,8 +450,12 @@ The worker maps these to `Result.success()`/`retry()`/`failure()` through
 11. **Purge is fail-closed**: it runs only when the account's device list was
     actually read (`devices == null` aborts it), and it asks for tombstones
     (`SyncLocalSource.tombstones`), not for the oldest page of rows.
-12. **Every Firestore failure is a `SyncRemoteException`**, so attempts are
-    counted, a retryable error stops the batch and a permanent one is skipped.
+12. **Every Firestore failure is a `SyncRemoteException` with a kind**
+    (`TRANSIENT` / `DOCUMENT_REJECTED` / `ACCOUNT_DENIED` / `MISCONFIGURED`): a
+    transient error stops the batch, a rejected document is skipped and counted,
+    and a permission/auth failure aborts the batch and surfaces its message
+    instead of reporting success. `SyncLimits` caps every uploaded string to what
+    the rules accept, so an over-long value cannot be a rejected document.
 13. **One shared `SkewClock`** for the recorders and the service, so the offset a
     pull learns reaches the next local edit.
 14. **Remote settings are applied field by field inside the DataStore edit**
@@ -432,6 +463,21 @@ The worker maps these to `Result.success()`/`retry()`/`failure()` through
     reverted by a snapshot taken outside it.
 15. **Memory eviction ignores tombstones** (`MemoryEviction`), so the cap frees
     slots instead of re-queueing deletes of already-deleted rows.
+16. **The seed pages forward** (`SyncSeeder`) from the account cursor and refuses to
+    advance it when the queue gate is closed, so a library larger than a batch is
+    complete and a worker that beats the auth listener cannot skip it.
+17. **The profile identity is changeable but bounded**, so a Google name or email
+    change does not deny every write; `createdAt` stays immutable.
+18. **A tombstone is bounded** (`deleted == true` and at most eight keys), so the
+    tombstone short-circuit in the validators cannot be used to store an unbounded
+    body.
+19. **The tutor record's path is `…/tutor_progress/state`**: five segments was an
+    invalid document reference and threw at runtime, so the tutor record could
+    never sync.
+20. **Signing into a different account asks first** (`AccountSwitch`), and the
+    device's last account is remembered.
+21. **The flush's retry is the worker's `Result.retry()`**, because enqueueing
+    another unique work request while the worker runs is a no-op with `KEEP`.
 
 Remaining risks: the tutor record is still one blob (concurrent lessons lose one
 summary rewrite); `app/schemas/` is git-ignored so migrations are guarded by
@@ -444,9 +490,17 @@ summary rewrite); `app/schemas/` is git-ignored so migrations are guarded by
 
 `docs/firestore.rules` is deployed by hand:
 `firebase deploy --only firestore:rules` (or paste it in the console). It denies
-everything outside the caller's subtree, requires the sync metadata and caps
-string sizes. Until it is published the default production database denies every
-read, and the app reports that as "publish the security rules".
+everything outside the caller's subtree, requires the sync metadata, caps string
+sizes, accepts a metadata-only tombstone and lets the retention purge delete one.
+Until it is published the default production database denies every read, and the
+app reports that as "publish the security rules".
+
+The rules are **executed** by `tools/firestore-rules-test/rules.test.cjs` on the
+Firestore emulator (`run.ps1` starts it): profile create/update, the Google
+identity changing, a live chat, a tombstone, an over-long message, the retention
+delete, another user's subtree and a signed-out client. `cloud/FirestoreRulesLintTest`
+is a lint, not an evaluation: it compares the documents the adapter writes with
+the fields the rules require, which keeps the two in step between emulator runs.
 
 ---
 
@@ -467,6 +521,8 @@ read, and the app reports that as "publish the security rules".
 | `cloud/GoogleSignIn.kt` | Credential Manager sign-in |
 | `cloud/SyncWorker.kt`, `cloud/SyncPolicy.kt` | WorkManager, scheduling and worker decisions |
 | `cloud/MemoryDedupe.kt`, `cloud/FirestoreDocuments.kt` | dedupe rule, JSON ↔ Firestore |
+| `cloud/SyncSeeder.kt` | the paged seed walk and its gate |
+| `sync/SyncLimits.kt` | the write caps the rules accept |
 | `cloud/SyncPolicy.kt` | scheduling, worker outcome, `SyncGate`, `SyncSeed`, `SyncReport` |
 | `memory/MemoryEviction.kt` | which facts the cap drops |
 | `ui/settings/CloudSyncSection.kt` | the Settings area |

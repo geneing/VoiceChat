@@ -139,7 +139,7 @@ app/src/main/java/com/voicechat/assistant/
   sync/                      the pure engine: SyncModel (paths, keys, stamps),
                              MergeResolver + TombstonePolicy, SkewClock,
                              SyncOutbox + OutboxGateway, SyncEngine,
-                             SyncPayloads + SyncMapper, SettingsSync
+                             SyncPayloads + SyncMapper, SettingsSync, SyncLimits
   realtime/
     SessionConfig.kt         endpoint + config snapshot
     SessionPayloads.kt       client → server JSON builders (pure)
@@ -565,27 +565,43 @@ feature existed: no Firestore traffic, no required setup, no crash.
   upload (each write is a transaction that re-applies the merge), then witnessed
   tombstones. Firestore listeners reuse `SyncEngine.apply`, so a live change
   behaves exactly like a catch-up pull.
-- **The seed** (`SyncSeed` + `seededUid`/`seededUntil` in `cloud_sync_state`)
+- **The seed** (`SyncSeeder` + `seededUid`/`seededUntil` in `cloud_sync_state`)
   uploads everything the device already had on the first sign-in, and whatever was
-  written while signed out on a later one. It has to: the recorders only queue
-  while a configured account is signed in, which is what keeps a signed-out
-  install identical to the old app (writes are stamped, nothing queues, the outbox
-  cannot grow to its cap).
+  written while signed out on a later one. It pages forward from the cursor
+  (`updatedAfter(since, limit)`, `since` moving to the last row of each page) so a
+  library larger than a batch is complete, and it does **not** advance the cursor
+  when the queue gate is closed — a worker that beats the auth listener must not
+  mark the library seeded. The recorders only queue while a configured account is
+  signed in, which is what keeps a signed-out install identical to the old app.
+- **A different account asks first** (`AccountSwitch`, `lastUid` in
+  `cloud_sync_state`): the seed is per account, so signing into another Google
+  account would upload this device's chats and memory into it. Settings shows
+  "This will upload this device's chats and memory to <email>" and nothing is
+  seeded or uploaded until the user confirms (or signs out). The first account a
+  device uses asks nothing.
 - **Triggers:** app start, foreground (`ON_START`, throttled to 5 minutes),
   network available, a one-shot `SyncWorker` when something is queued
-  (`ExistingWorkPolicy.KEEP`, so a new change never cancels a running upload; the
-  service asks for another pass when entries remain), and a 6-hour periodic
-  worker with exponential backoff. An offline write lands in the outbox table, so
-  it survives process death; a failed flush keeps the entry.
-- **Failures are translated once**, in `FirestoreSyncRemote`: every Firestore
-  error becomes a `SyncRemoteException` with a retryability flag. A retryable
-  failure stops the batch; a permanent one (a document the server rejects, an
-  unreadable payload) is skipped and counted in `FlushReport.skipped`, and its
-  attempt count is kept — it never blocks the entries behind it.
+  (`ExistingWorkPolicy.KEEP`, so a new change never cancels a running upload), and
+  a 6-hour periodic worker with exponential backoff. When a run leaves entries
+  queued, the worker returns `Result.retry()` itself — enqueueing another unique
+  request from inside the running worker would be a no-op with `KEEP`. An offline
+  write lands in the outbox table, so it survives process death; a failed flush
+  keeps the entry.
+- **Failures are translated once**, in `FirestoreSyncRemote`, into a
+  `SyncRemoteException` with a **kind**: `TRANSIENT` stops the batch (the worker
+  retries), `DOCUMENT_REJECTED` skips and counts one entry in
+  `FlushReport.skipped` (its attempt count is kept, it never blocks the queue),
+  and `ACCOUNT_DENIED` (permission denied, stale token) aborts the batch and
+  surfaces its message — skipping it would report success while nothing uploads.
+  `SyncLimits` caps every uploaded string to what the rules accept, so an
+  over-long message is not a rejected document at all.
 - **Tombstone purge is fail-closed.** It runs only when the account's device list
   was actually read (`devices == null` aborts it, where an empty list is a
-  single-device account), and it asks `SyncLocalSource.tombstones` for tombstones
-  rather than the oldest page of (usually live) rows.
+  single-device account). It merges two sources — tombstones past the retention
+  window (a SQL query) and the ones every device has seen — so a page of fresh,
+  ineligible tombstones cannot starve an expired one. Device `lastSeenAt` values
+  are server timestamps and the witness rule compares them with the tombstone's
+  server write time; the 90-day backstop stays on the local clock.
 - **Schema (Room v4).** v3 added `deleted`/`updatedBy` and `messages.updatedAt`
   (`MIGRATION_2_3`); v4 added `sync_outbox` (`MIGRATION_3_4`). Both databases run
   the same migrations. The `@ColumnInfo(defaultValue = ...)` annotations must
@@ -978,11 +994,20 @@ foreground throttle, network, worker outcome mapping, signed-out empty plan),
 `cloud/FirestoreDocumentsTest` (JSON ↔ Firestore types) and
 `data/db/SyncMigrationSqlTest` + `data/db/DaoSqlTest` (the migration SQL matches
 the entities, and every user-facing query filters `deleted = 0`; no `DELETE FROM`
-outside the tombstone purge), and `cloud/FirestoreContractTest` (the documents the
-adapter writes satisfy what `docs/firestore.rules` requires: the profile fields,
-a metadata-only tombstone, and a delete rule for tombstones) and
-`cloud/SyncCoordinatorPolicyTest` (seed selection, the signed-out recorder gate,
-the worker's auth fallback, the per-cycle report, memory eviction).
+outside the tombstone purge), and `cloud/FirestoreRulesLintTest` (a **lint**, not an evaluation: the documents the
+adapter writes satisfy what `docs/firestore.rules` requires — profile fields, a
+bounded metadata-only tombstone, a delete rule for tombstones, caps that match
+`SyncLimits`) and `cloud/SyncCoordinatorPolicyTest` (the account-switch rule, the
+signed-out recorder gate, the worker's auth fallback, the per-cycle report, memory
+eviction) and `cloud/SyncSeederTest` (paging, the closed-gate race, the cursor).
+
+The rules themselves are executed, not grepped, by
+`tools/firestore-rules-test/run.ps1`: it starts the Firestore emulator with
+`docs/firestore.rules` and runs `rules.test.cjs` (`@firebase/rules-unit-testing`)
+over the profile (including a changed Google email), a live chat, a tombstone, an
+over-long message, the retention delete, another user's subtree and a signed-out
+client. It needs Node and a JDK, so it is not part of the Gradle build; run it
+after editing a rule.
 
 Behaviour that only real SQLite can prove lives in `app/src/androidTest`
 (`SyncDaoTest`, run with `:app:connectedDebugAndroidTest` on the emulator): a
