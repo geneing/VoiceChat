@@ -30,6 +30,9 @@ interface ChatDao {
     @Query(ChatQueries.UPDATED_AFTER)
     suspend fun updatedAfter(since: Long, limit: Int): List<ChatEntity>
 
+    @Query(ChatQueries.SAME_MILLIS_AFTER)
+    suspend fun sameMillisAfter(at: Long, afterId: String, limit: Int): List<ChatEntity>
+
     @Query(ChatQueries.TOMBSTONES)
     suspend fun tombstones(limit: Int): List<ChatEntity>
 
@@ -89,6 +92,9 @@ interface MessageDao {
     @Query(MessageQueries.UPDATED_AFTER)
     suspend fun updatedAfter(since: Long, limit: Int): List<MessageEntity>
 
+    @Query(MessageQueries.SAME_MILLIS_AFTER)
+    suspend fun sameMillisAfter(at: Long, afterId: String, limit: Int): List<MessageEntity>
+
     @Query(MessageQueries.TOMBSTONES)
     suspend fun tombstones(limit: Int): List<MessageEntity>
 
@@ -143,6 +149,9 @@ interface MemoryDao {
 
     @Query(MemoryQueries.UPDATED_AFTER)
     suspend fun updatedAfter(since: Long, limit: Int): List<MemoryFactEntity>
+
+    @Query(MemoryQueries.SAME_MILLIS_AFTER)
+    suspend fun sameMillisAfter(at: Long, afterId: String, limit: Int): List<MemoryFactEntity>
 
     @Query(MemoryQueries.TOMBSTONES)
     suspend fun tombstones(limit: Int): List<MemoryFactEntity>

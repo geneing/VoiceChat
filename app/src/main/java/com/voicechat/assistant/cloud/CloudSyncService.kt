@@ -502,30 +502,28 @@ class CloudSyncService(
      * The seed step: upload this device's existing library, and whatever it wrote
      * while signed out.
      *
-     * `SyncSeeder` pages forward from the account's cursor (so a library larger
-     * than one batch is seeded completely), refuses to run when the queue gate is
-     * closed (a worker that beats the auth listener), and only then is the cursor
-     * moved — a seed that queued nothing must not pretend the library is done.
+     * `SyncSeeder` pages forward with a `(updatedAt, id)` cursor, refuses to run
+     * when the queue gate is closed (a worker that beats the auth listener), and
+     * stops when the outbox is full. The cursor only ever moves to the last row the
+     * queue accepted, so a refused tail is resumed by the next cycle instead of
+     * being left behind the cursor forever.
      */
     private suspend fun seed(uid: String, remote: FirestoreSyncRemote) {
         val cursor = state.seedCursor(uid)
         val seeder = SyncSeeder(
             gateOpen = { recorders.values.any { it.enabled } },
-            fetch = { mode, collection, since, limit ->
-                localByMode[mode]?.list(collection, mode, since, limit).orEmpty()
+            page = { mode, collection, at, limit ->
+                localByMode[mode]?.page(collection, mode, at, limit).orEmpty()
             },
             enqueue = { mode, record ->
-                val recorder = recorders[mode]
-                if (recorder != null) {
-                    val stamp = if (record.updatedBy.isBlank()) recorder.stamp() else null
-                    recorder.seed(
-                        if (stamp == null) {
-                            record
-                        } else {
-                            record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
-                        },
-                    )
+                val recorder = recorders[mode] ?: return@SyncSeeder false
+                val stamped = if (record.updatedBy.isBlank()) {
+                    val stamp = recorder.stamp()
+                    record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
+                } else {
+                    record
                 }
+                recorder.seed(stamped) != com.voicechat.assistant.sync.EnqueueResult.REJECTED_FULL
             },
         )
         val rows = seeder.seed(cursor)
@@ -534,47 +532,57 @@ class CloudSyncService(
             return
         }
         var queued = rows.queued
+        val reachedCursor = rows.cursor
 
-        tutorStore.syncRecord()?.let { record ->
-            if (record.updatedAt > cursor) {
-                val recorder = recorders[ConversationMode.SPANISH_TUTOR]
-                val stamp = recorder?.stamp()
-                if (recorder != null && stamp != null) {
-                    recorder.seed(
-                        if (record.updatedBy.isBlank()) {
-                            record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
-                        } else {
-                            record
-                        },
-                    )
+        if (rows.stoppedByFullQueue) {
+            AppLog.warn(
+                LogCategory.SYNC,
+                "Seed stopped: the outbox is full",
+                "queued=$queued cursor=${reachedCursor.updatedAt}/${reachedCursor.recordId}",
+            )
+        } else {
+            tutorStore.syncRecord()?.let { record ->
+                if (record.updatedAt > reachedCursor.updatedAt) {
+                    val recorder = recorders[ConversationMode.SPANISH_TUTOR]
+                    val stamp = recorder?.stamp()
+                    if (recorder != null && stamp != null) {
+                        recorder.seed(
+                            if (record.updatedBy.isBlank()) {
+                                record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
+                            } else {
+                                record
+                            },
+                        )
+                        queued++
+                    }
+                }
+            }
+
+            val accountFields = runCatchingSettings { remote.readSettings()?.fields?.keys.orEmpty() }
+            val recorder = recorders[ConversationMode.ASSISTANT]
+            if (recorder != null && accountFields != null) {
+                val stamp = recorder.stamp()
+                val toQueue = SyncSeed.settingsToQueue(
+                    localSnapshot = SettingsSync.snapshot(settings.current()),
+                    stamps = state.snapshot().settingsStamps,
+                    accountFields = accountFields,
+                    cursor = reachedCursor.updatedAt,
+                )
+                toQueue.forEach { (wire, value) ->
+                    recorder.seedSetting(wire, value, stamp)
                     queued++
                 }
             }
         }
 
-        val accountFields = runCatchingSettings { remote.readSettings()?.fields?.keys.orEmpty() }
-        val recorder = recorders[ConversationMode.ASSISTANT]
-        if (recorder != null && accountFields != null) {
-            val stamp = recorder.stamp()
-            val toQueue = SyncSeed.settingsToQueue(
-                localSnapshot = SettingsSync.snapshot(settings.current()),
-                stamps = state.snapshot().settingsStamps,
-                accountFields = accountFields,
-                cursor = cursor,
-            )
-            toQueue.forEach { (wire, value) ->
-                recorder.seedSetting(wire, value, stamp)
-                queued++
-            }
-        }
-
-        // Taken after the seed, so a row written during it is behind the cursor.
-        state.markSeeded(uid, clock.now())
+        // The cursor is the last accepted row, never the clock: a row the queue
+        // refused must stay in front of it.
+        state.markSeeded(uid, reachedCursor)
         if (queued > 0) {
             AppLog.info(
                 LogCategory.SYNC,
                 "Seeded $queued local change(s) for this account",
-                "cursor=$cursor",
+                "cursor=${reachedCursor.updatedAt}/${reachedCursor.recordId}",
             )
         }
     }

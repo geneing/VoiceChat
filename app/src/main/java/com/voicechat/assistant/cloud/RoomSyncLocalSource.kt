@@ -124,6 +124,42 @@ class RoomSyncLocalSource(
         else -> emptyList()
     }
 
+    /**
+     * The seed page, exact: the tail of the cursor's millisecond by id, then the
+     * rows after it. Two queries because a plain `updatedAt >` would skip the rest
+     * of a millisecond a page boundary fell in.
+     */
+    override suspend fun page(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        cursor: com.voicechat.assistant.cloud.SeedCursor,
+        limit: Int,
+    ): List<SyncRecord> {
+        fun <T> List<T>.takeRest() = take(limit)
+
+        return when (collection) {
+            SyncCollection.CHATS -> {
+                val tail = db.chatDao().sameMillisAfter(cursor.updatedAt, cursor.recordId, limit)
+                val rest = db.chatDao().updatedAfter(cursor.updatedAt, limit - tail.size)
+                (tail + rest).takeRest().map { SyncMapper.chat(this.mode, it) }
+            }
+
+            SyncCollection.MESSAGES -> {
+                val tail = db.messageDao().sameMillisAfter(cursor.updatedAt, cursor.recordId, limit)
+                val rest = db.messageDao().updatedAfter(cursor.updatedAt, limit - tail.size)
+                (tail + rest).takeRest().map { SyncMapper.message(this.mode, it) }
+            }
+
+            SyncCollection.MEMORY -> {
+                val tail = db.memoryDao().sameMillisAfter(cursor.updatedAt, cursor.recordId, limit)
+                val rest = db.memoryDao().updatedAfter(cursor.updatedAt, limit - tail.size)
+                (tail + rest).takeRest().map { SyncMapper.memoryFact(this.mode, it) }
+            }
+
+            else -> emptyList()
+        }
+    }
+
     /** The purge asks for tombstones, so a page of live rows cannot starve it. */
     override suspend fun tombstones(
         collection: SyncCollection,

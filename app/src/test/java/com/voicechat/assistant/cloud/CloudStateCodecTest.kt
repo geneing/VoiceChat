@@ -76,6 +76,17 @@ class CloudStateCodecTest {
     }
 
     @Test
+    fun `seed cursors are kept per account`() {
+        val cursors = mapOf(
+            "uid-1" to SeedCursor(updatedAt = 1_700_000_000_000, recordId = "chat-9"),
+            "uid-2" to SeedCursor(updatedAt = 5, recordId = "chat-1"),
+        )
+        assertEquals(cursors, CloudStateCodec.decodeSeedCursors(CloudStateCodec.encodeSeedCursors(cursors)))
+        assertTrue(CloudStateCodec.decodeSeedCursors("{").isEmpty())
+        assertTrue(CloudStateCodec.decodeSeedCursors(null).isEmpty())
+    }
+
+    @Test
     fun `a stamp keeps its value and device`() {
         val decoded = CloudStateCodec.decodeStamps(
             CloudStateCodec.encodeStamps(

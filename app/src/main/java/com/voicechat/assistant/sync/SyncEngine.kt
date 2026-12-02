@@ -105,6 +105,26 @@ interface SyncLocalSource {
         limit: Int,
     ): List<SyncRecord> = tombstones(collection, mode, limit).filter { it.updatedAt < cutoff }
 
+    /**
+     * One seed page after [cursor], ordered by `(updatedAt, id)`. The default is a
+     * best effort over [list]; the Room source implements it exactly in SQL so a
+     * run of rows sharing one millisecond pages correctly.
+     */
+    suspend fun page(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        cursor: com.voicechat.assistant.cloud.SeedCursor,
+        limit: Int,
+    ): List<SyncRecord> = list(
+        collection,
+        mode,
+        since = if (cursor.updatedAt > 0) cursor.updatedAt - 1 else 0L,
+        limit = limit,
+    )
+        .filter { cursor.isBefore(it) }
+        .sortedWith(compareBy({ it.updatedAt }, { it.key.recordId }))
+        .take(limit)
+
     suspend fun purge(key: SyncKey)
 }
 

@@ -235,6 +235,30 @@ class SyncDaoTest {
     }
 
     @Test
+    fun theSeedPageWalksARunOfRowsSharingOneMillisecond() = runBlocking {
+        // A deleted 600-message chat stamps them all with one time; the seed must
+        // page through the run by id instead of re-reading or losing its tail.
+        repeat(600) { index ->
+            db.chatDao().upsert(chat(id = "chat-%03d".format(index), updatedAt = 5_000))
+            db.chatDao().tombstone("chat-%03d".format(index), 5_000, "device-a")
+        }
+        val source = RoomSyncLocalSource(db, mode)
+        val seen = mutableSetOf<String>()
+        var cursor = com.voicechat.assistant.cloud.SeedCursor.START
+        while (true) {
+            val page = source.page(SyncCollection.CHATS, mode, cursor, limit = 100)
+            if (page.isEmpty()) break
+            page.forEach { record ->
+                assertTrue("a row was paged twice: ${record.key.recordId}", seen.add(record.key.recordId))
+                cursor = com.voicechat.assistant.cloud.SeedCursor(record.updatedAt, record.key.recordId)
+            }
+            if (page.size < 100) break
+        }
+        assertEquals(600, seen.size)
+        assertEquals("chat-599", cursor.recordId)
+    }
+
+    @Test
     fun thePurgeBackstopQueryFindsOldTombstonesBehindFreshOnes() = runBlocking {
         // The purge has two sources: tombstones every device has seen, and the ones
         // past the retention window. A page of fresh tombstones must not hide an

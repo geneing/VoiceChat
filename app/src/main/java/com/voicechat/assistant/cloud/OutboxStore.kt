@@ -122,6 +122,12 @@ object OutboxMapping {
         val op = runCatching { OutboxOp.valueOf(row.op) }.getOrNull() ?: return null
         val field = row.field.takeIf { it.isNotBlank() }
         if ((collection == SyncCollection.SETTINGS) != (field != null)) return null
+        // Rows written before the tutor document gained its `state` id point at a
+        // path that is no longer a document reference; dropping them is safer than
+        // uploading a record under the wrong id.
+        if (collection == SyncCollection.TUTOR_PROGRESS && row.recordId != SyncKey.PROGRESS_RECORD_ID) {
+            return null
+        }
         val key = runCatching {
             SyncKey(collection, mode, row.recordId, field)
         }.getOrNull() ?: return null

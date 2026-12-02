@@ -82,6 +82,26 @@ class OutboxMappingTest {
     }
 
     @Test
+    fun `a row pointing at the old tutor path is dropped`() {
+        // Before the document got its `state` id the path had five segments and was
+        // not a document reference; replaying that row would upload under an id
+        // that never existed.
+        val row = SyncOutboxEntity(
+            collection = "tutor_progress",
+            mode = "spanish_tutor",
+            recordId = "progress",
+            field = "",
+            op = "UPSERT",
+            updatedAt = 1,
+            updatedBy = "d",
+            enqueuedAt = 1,
+        )
+        assertNull(OutboxMapping.toEntry(row))
+        val current = row.copy(recordId = SyncKey.PROGRESS_RECORD_ID)
+        assertNotNull(OutboxMapping.toEntry(current))
+    }
+
+    @Test
     fun `an unknown collection is dropped, not guessed`() {
         val row = SyncOutboxEntity(
             collection = "friends",

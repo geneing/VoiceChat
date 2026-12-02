@@ -16,7 +16,12 @@ internal object ChatQueries {
     const val FIND_LIVE = "SELECT * FROM chats WHERE id = :id AND deleted = 0 LIMIT 1"
     const val FIND_ANY = "SELECT * FROM chats WHERE id = :id LIMIT 1"
     const val UPDATED_AFTER =
-        "SELECT * FROM chats WHERE updatedAt > :since ORDER BY updatedAt ASC LIMIT :limit"
+        "SELECT * FROM chats WHERE updatedAt > :since ORDER BY updatedAt ASC, id ASC LIMIT :limit"
+
+    /** The tail of a millisecond a page boundary fell in, ordered by id. */
+    const val SAME_MILLIS_AFTER =
+        "SELECT * FROM chats WHERE updatedAt = :at AND id > :afterId " +
+            "ORDER BY updatedAt ASC, id ASC LIMIT :limit"
     const val RENAME_LIVE =
         "UPDATE chats SET title = :title, updatedAt = :updatedAt, updatedBy = :updatedBy " +
             "WHERE id = :id AND deleted = 0"
@@ -42,7 +47,11 @@ internal object MessageQueries {
     const val FIND_LIVE = "SELECT * FROM messages WHERE id = :id AND deleted = 0 LIMIT 1"
     const val FIND_ANY = "SELECT * FROM messages WHERE id = :id LIMIT 1"
     const val UPDATED_AFTER =
-        "SELECT * FROM messages WHERE updatedAt > :since ORDER BY updatedAt ASC LIMIT :limit"
+        "SELECT * FROM messages WHERE updatedAt > :since ORDER BY updatedAt ASC, id ASC LIMIT :limit"
+
+    const val SAME_MILLIS_AFTER =
+        "SELECT * FROM messages WHERE updatedAt = :at AND id > :afterId " +
+            "ORDER BY updatedAt ASC, id ASC LIMIT :limit"
     const val LAST_LIVE =
         "SELECT * FROM messages WHERE chatId = :chatId AND deleted = 0 " +
             "ORDER BY createdAt DESC LIMIT 1"
@@ -72,7 +81,11 @@ internal object MemoryQueries {
     const val FIND_BY_SUBJECT_ANY =
         "SELECT * FROM memory_facts WHERE kind = :kind AND subject = :subject LIMIT 1"
     const val UPDATED_AFTER =
-        "SELECT * FROM memory_facts WHERE updatedAt > :since ORDER BY updatedAt ASC LIMIT :limit"
+        "SELECT * FROM memory_facts WHERE updatedAt > :since ORDER BY updatedAt ASC, id ASC LIMIT :limit"
+
+    const val SAME_MILLIS_AFTER =
+        "SELECT * FROM memory_facts WHERE updatedAt = :at AND id > :afterId " +
+            "ORDER BY updatedAt ASC, id ASC LIMIT :limit"
     const val EDIT_LIVE =
         "UPDATE memory_facts SET text = :text, keywords = :keywords, updatedAt = :updatedAt, " +
             "updatedBy = :updatedBy WHERE id = :id AND deleted = 0"

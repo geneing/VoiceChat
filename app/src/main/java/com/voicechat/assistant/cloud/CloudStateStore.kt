@@ -34,10 +34,8 @@ data class CloudState(
     /** Per-field settings clocks, so an offline edit is not overwritten by an older remote one. */
     val settingsStamps: Map<String, PreferenceValue> = emptyMap(),
     val lastSyncAt: Long = 0L,
-    /** The account whose existing data was seeded into the outbox. */
-    val seededUid: String = "",
-    /** Newest local `updatedAt` already seeded for [seededUid]. */
-    val seededUntil: Long = 0L,
+    /** How far each account has been seeded, keyed by uid. */
+    val seededCursors: Map<String, SeedCursor> = emptyMap(),
 )
 
 /**
@@ -56,8 +54,7 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         val watermarksKey = stringPreferencesKey("watermarks")
         val settingsStampsKey = stringPreferencesKey("settings_stamps")
         val lastSyncKey = stringPreferencesKey("last_sync_at")
-        val seededUidKey = stringPreferencesKey("seeded_uid")
-        val seededUntilKey = stringPreferencesKey("seeded_until")
+        val seededCursorsKey = stringPreferencesKey("seeded_cursors")
         val lastUidKey = stringPreferencesKey("last_uid")
     }
 
@@ -68,8 +65,7 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
             watermarks = CloudStateCodec.decodeWatermarks(prefs[watermarksKey]),
             settingsStamps = CloudStateCodec.decodeStamps(prefs[settingsStampsKey]),
             lastSyncAt = prefs[lastSyncKey]?.toLongOrNull() ?: 0L,
-            seededUid = prefs[seededUidKey].orEmpty(),
-            seededUntil = prefs[seededUntilKey]?.toLongOrNull() ?: 0L,
+            seededCursors = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]),
         )
     }
 
@@ -97,8 +93,7 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
                 watermarks = CloudStateCodec.decodeWatermarks(prefs[watermarksKey]),
                 settingsStamps = CloudStateCodec.decodeStamps(prefs[settingsStampsKey]),
                 lastSyncAt = prefs[lastSyncKey]?.toLongOrNull() ?: 0L,
-                seededUid = prefs[seededUidKey].orEmpty(),
-                seededUntil = prefs[seededUntilKey]?.toLongOrNull() ?: 0L,
+                seededCursors = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]),
             )
         }
         return created ?: snapshot()
@@ -123,14 +118,13 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
     }
 
     /**
-     * How far this device's data has been seeded into an account. A different uid
-     * seeds from the beginning, which is what makes "sign in and everything is
-     * backed up" true for data that existed before the first sign-in.
+     * How far this device's data has been seeded into [uid]. Per account, so
+     * switching back to a previous account resumes instead of re-uploading the
+     * whole library. An unknown uid starts at [SeedCursor.START].
      */
-    suspend fun seedCursor(uid: String): Long {
-        val prefs = data.data.first()
-        return if (prefs[seededUidKey] == uid) prefs[seededUntilKey]?.toLongOrNull() ?: 0L else 0L
-    }
+    suspend fun seedCursor(uid: String): SeedCursor = data.data.first()
+        .let { CloudStateCodec.decodeSeedCursors(it[seededCursorsKey])[uid] }
+        ?: SeedCursor.START
 
     /** The last account this device used, so a different one can be confirmed first. */
     suspend fun lastUid(): String = data.data.first()[lastUidKey].orEmpty()
@@ -139,10 +133,11 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         data.edit { it[lastUidKey] = uid }
     }
 
-    suspend fun markSeeded(uid: String, until: Long) {
+    suspend fun markSeeded(uid: String, cursor: SeedCursor) {
         data.edit { prefs ->
-            prefs[seededUidKey] = uid
-            prefs[seededUntilKey] = until.toString()
+            val cursors = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]).toMutableMap()
+            cursors[uid] = cursor
+            prefs[seededCursorsKey] = CloudStateCodec.encodeSeedCursors(cursors)
         }
     }
 
@@ -195,6 +190,18 @@ object CloudStateCodec {
     }
 
     private fun mapSerializer() = MapSerializer(String.serializer(), Long.serializer())
+
+    fun encodeSeedCursors(values: Map<String, SeedCursor>): String =
+        json.encodeToString(seedCursorSerializer(), values)
+
+    fun decodeSeedCursors(text: String?): Map<String, SeedCursor> {
+        if (text.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            json.decodeFromString(seedCursorSerializer(), text).filterKeys { it.isNotBlank() }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun seedCursorSerializer() = MapSerializer(String.serializer(), SeedCursor.serializer())
 
     private fun stampSerializer() = MapSerializer(String.serializer(), PreferenceValue.serializer())
 }
