@@ -128,7 +128,8 @@ app/src/main/java/com/voicechat/assistant/
     model/                   UI/domain models, attachments, metrics
   memory/                    MemoryStore (CRUD, caps), MemoryExtractor (rules),
                              MemoryRanker (lexical scoring), MemoryPrompt (blocks,
-                             tool JSON), MemoryGuard (sanitize, redact)
+                             tool JSON), MemoryGuard (sanitize, redact),
+                             MemoryEviction (what the cap drops)
   cloud/                     Cloud sync against Firebase: CloudSyncAvailability,
                              CloudSyncService (accounts, cycle, listeners),
                              FirestoreSyncRemote, RoomSyncLocalSource,
@@ -558,15 +559,33 @@ feature existed: no Firestore traffic, no required setup, no crash.
   `RoomSyncLocalSource`; the outbox is the Room table behind `OutboxGateway`.
   `MergeResolver` is the merge rule, `SkewClock` the drift correction,
   `TombstonePolicy` the retention rule, `SyncMapper`/`SettingsSync` the mapping.
-- **One cycle at a time**, pull then flush: settings, tutor progress, then
-  chats → messages → memory for both modes, watermarked by `serverUpdatedAt`;
-  then the outbox uploads (each write is a transaction that re-applies the merge);
-  then witnessed tombstones are purged. Firestore listeners reuse
-  `SyncEngine.apply`, so a live change behaves exactly like a catch-up pull.
+- **One cycle at a time and on `Dispatchers.IO`**, pull then seed then flush:
+  settings, tutor progress, chats → messages → memory for both modes (watermarked
+  by `serverUpdatedAt`), a per-collection `SYNC` log line, the seed, the outbox
+  upload (each write is a transaction that re-applies the merge), then witnessed
+  tombstones. Firestore listeners reuse `SyncEngine.apply`, so a live change
+  behaves exactly like a catch-up pull.
+- **The seed** (`SyncSeed` + `seededUid`/`seededUntil` in `cloud_sync_state`)
+  uploads everything the device already had on the first sign-in, and whatever was
+  written while signed out on a later one. It has to: the recorders only queue
+  while a configured account is signed in, which is what keeps a signed-out
+  install identical to the old app (writes are stamped, nothing queues, the outbox
+  cannot grow to its cap).
 - **Triggers:** app start, foreground (`ON_START`, throttled to 5 minutes),
-  network available, a debounced one-shot `SyncWorker` when something is queued,
-  and a 6-hour periodic worker with exponential backoff. An offline write lands in
-  the outbox table, so it survives process death; a failed flush keeps the entry.
+  network available, a one-shot `SyncWorker` when something is queued
+  (`ExistingWorkPolicy.KEEP`, so a new change never cancels a running upload; the
+  service asks for another pass when entries remain), and a 6-hour periodic
+  worker with exponential backoff. An offline write lands in the outbox table, so
+  it survives process death; a failed flush keeps the entry.
+- **Failures are translated once**, in `FirestoreSyncRemote`: every Firestore
+  error becomes a `SyncRemoteException` with a retryability flag. A retryable
+  failure stops the batch; a permanent one (a document the server rejects, an
+  unreadable payload) is skipped and counted in `FlushReport.skipped`, and its
+  attempt count is kept — it never blocks the entries behind it.
+- **Tombstone purge is fail-closed.** It runs only when the account's device list
+  was actually read (`devices == null` aborts it, where an empty list is a
+  single-device account), and it asks `SyncLocalSource.tombstones` for tombstones
+  rather than the oldest page of (usually live) rows.
 - **Schema (Room v4).** v3 added `deleted`/`updatedBy` and `messages.updatedAt`
   (`MIGRATION_2_3`); v4 added `sync_outbox` (`MIGRATION_3_4`). Both databases run
   the same migrations. The `@ColumnInfo(defaultValue = ...)` annotations must
@@ -577,7 +596,8 @@ feature existed: no Firestore traffic, no required setup, no crash.
   by `DaoSqlTest`); the sync adapters use the unfiltered `findRow`/tombstone
   variants. Tombstones are purged only when every device registered before the
   delete has synced since, or after 90 days.
-- **Conflicts:** newest `updatedAt` wins, a tombstone beats an equal or older
+- **Conflicts:** newest `updatedAt` wins, a newer local tombstone still uploads
+  (so the delete travels), a tombstone beats an equal or older
   edit, a pending local change wins a tie on a pull, and the device id is the
   final tie-break. A pending change that loses is removed **and reported**
   (`supersededLocal` + a `SYNC` log), never dropped silently. Memory facts with a
@@ -958,9 +978,19 @@ foreground throttle, network, worker outcome mapping, signed-out empty plan),
 `cloud/FirestoreDocumentsTest` (JSON ↔ Firestore types) and
 `data/db/SyncMigrationSqlTest` + `data/db/DaoSqlTest` (the migration SQL matches
 the entities, and every user-facing query filters `deleted = 0`; no `DELETE FROM`
-outside the tombstone purge). The migration tests are the substitute for an
-instrumentation test: `app/schemas/` is git-ignored, so the SQL lists are the
-artifact under test.
+outside the tombstone purge), and `cloud/FirestoreContractTest` (the documents the
+adapter writes satisfy what `docs/firestore.rules` requires: the profile fields,
+a metadata-only tombstone, and a delete rule for tombstones) and
+`cloud/SyncCoordinatorPolicyTest` (seed selection, the signed-out recorder gate,
+the worker's auth fallback, the per-cycle report, memory eviction).
+
+Behaviour that only real SQLite can prove lives in `app/src/androidTest`
+(`SyncDaoTest`, run with `:app:connectedDebugAndroidTest` on the emulator): a
+pulled chat re-write keeps its messages (the cascade that `INSERT OR REPLACE`
+caused), a chat tombstone drops its messages, a live message under a tombstoned
+chat is refused, every tombstone filter, the unique `(kind, subject)` index, the
+outbox key and the tombstone query. Keep both suites green; the string-level DAO
+test is not a substitute for these.
 
 UI tests are not required; verify screens on the emulator with `adb` screenshots.
 

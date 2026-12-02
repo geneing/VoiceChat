@@ -64,8 +64,9 @@ database and the tutor database logically separate on the server, exactly as
 `deviceId` is a UUID generated on first use and kept in DataStore
 (`cloud_sync_state`). The name defaults to `Build.MODEL` and is editable in
 Settings → Back up & sync. Every cycle refreshes `lastSeenAt`, which tombstone
-retention uses. The device map is written in a transaction so two devices cannot
-clobber each other's entry.
+retention uses, and writes `email`/`displayName` from the signed-in user — a
+profile create rule may not require a field the client never writes. The device
+map is written in a transaction so two devices cannot clobber each other's entry.
 
 No Firebase identifier lives in `BuildConfig`: the google-services plugin
 generates `google_app_id`, `project_id`, the API key and
@@ -172,6 +173,12 @@ which is what stops a remote value from overwriting an offline local edit.
 chat tombstones the chat and every message of it, queues one `DELETE` per record,
 and drops the local message rows when the tombstone is applied on a device. A
 pull of a chat tombstone purges that chat's messages locally.
+
+A tombstone body is **metadata only** (`id`, `updatedAt`, `updatedBy`,
+`deleted`, `schemaVersion`, `serverUpdatedAt`), and the rules accept exactly that
+shape: the document validators short-circuit on `deleted == true`, and the delete
+rule lets the retention purge remove a tombstone (`resource.data.deleted == true`)
+while a live document can never be hard-deleted from a client.
 
 ### 3.7 Why these fields
 
@@ -321,14 +328,19 @@ under one mutex; the engine talks to it through `OutboxGateway`. The rules:
 | App start | one cycle when configured + signed in |
 | Foreground (`ON_START`) | one cycle if the last one is older than 5 minutes and none is running |
 | Network available | one cycle unless one is already in flight |
-| Local change | the outbox collector enqueues a unique one-shot `SyncWorker` (network constraint, replaced on each change, so a burst is debounced) |
+| Local change | the outbox collector enqueues a unique one-shot `SyncWorker` (network constraint, `ExistingWorkPolicy.KEEP`, so a change never cancels a running upload) |
 | WorkManager periodic | every 6 hours, network connected, exponential backoff from 30 s |
 | Sign-out | cancels both workers, clears the queue and the cursors |
 
-One cycle at a time (`Mutex`); listener deliveries take a second mutex so a live
-update is not blocked behind a slow pull. Per cycle: pull settings, pull tutor
-progress, pull chats → messages → memory for both modes (watermarked by
-`serverUpdatedAt`), flush the outbox, purge witnessed tombstones.
+One cycle at a time (`Mutex`) and always on `Dispatchers.IO`; listener deliveries
+take a second mutex so a live update is not blocked behind a slow pull. Per cycle:
+pull settings, pull tutor progress, pull chats → messages → memory for both modes
+(watermarked by `serverUpdatedAt`), log the per-collection counts
+(`applied`/`kept`/`superseded`/`tombstones`), seed the local library, flush the
+outbox, then purge witnessed tombstones.
+
+After the cycle, anything still queued (a change made during the run, or a
+rejected document) schedules one more one-shot run.
 
 Firestore listeners are registered on sign-in for every collection of both modes,
 the settings document and the tutor record; they apply through the same
@@ -361,6 +373,11 @@ hash) and a web client (`client_type` 3, which generates
 | no Google account | "No Google account is available on this device…" | — |
 | sign-in cancelled | "Sign-in cancelled." | — |
 | `UNAVAILABLE`/timeouts | "Cloud sync could not reach the server…" | yes (worker backoff) |
+| a document the server rejects (e.g. a message over 20 000 chars) | the entry is skipped and counted (`FlushReport.skipped`), the rest of the batch still uploads | no |
+
+A retryable failure stops the batch (the network is down); a non-retryable one
+skips only that entry, counts it, and increments its `attempts` so it is visible
+instead of silently disappearing.
 
 The worker maps these to `Result.success()`/`retry()`/`failure()` through
 `SyncWorkerPolicy`, so a rules problem does not spin a retry loop.
@@ -395,6 +412,26 @@ The worker maps these to `Result.success()`/`retry()`/`failure()` through
 6. **Prompt migration** only queues a change when the text actually changed.
 7. **Sign-in is Credential Manager**, never the deprecated GoogleSignInClient;
    the web client id comes from the generated resource.
+8. **A pulled chat is updated in place.** `ChatDao` no longer uses
+   `@Insert(REPLACE)`: REPLACE deletes the row first and the messages cascade on
+   that delete, so re-writing a chat erased its history (the message watermark had
+   already passed it). The adapter updates and inserts only when the row is new.
+9. **Seed on sign-in** (`SyncSeed`, §7), so the Settings promise "signing in backs
+   up this device" is true for data that predates the account.
+10. **The recorder gate** keeps a signed-out install identical to the old app:
+    writes are stamped, nothing is queued, and the seed uploads them later.
+11. **Purge is fail-closed**: it runs only when the account's device list was
+    actually read (`devices == null` aborts it), and it asks for tombstones
+    (`SyncLocalSource.tombstones`), not for the oldest page of rows.
+12. **Every Firestore failure is a `SyncRemoteException`**, so attempts are
+    counted, a retryable error stops the batch and a permanent one is skipped.
+13. **One shared `SkewClock`** for the recorders and the service, so the offset a
+    pull learns reaches the next local edit.
+14. **Remote settings are applied field by field inside the DataStore edit**
+    (`applyRemoteFields`), so a concurrent change (the API key included) is never
+    reverted by a snapshot taken outside it.
+15. **Memory eviction ignores tombstones** (`MemoryEviction`), so the cap frees
+    slots instead of re-queueing deletes of already-deleted rows.
 
 Remaining risks: the tutor record is still one blob (concurrent lessons lose one
 summary rewrite); `app/schemas/` is git-ignored so migrations are guarded by
@@ -430,5 +467,7 @@ read, and the app reports that as "publish the security rules".
 | `cloud/GoogleSignIn.kt` | Credential Manager sign-in |
 | `cloud/SyncWorker.kt`, `cloud/SyncPolicy.kt` | WorkManager, scheduling and worker decisions |
 | `cloud/MemoryDedupe.kt`, `cloud/FirestoreDocuments.kt` | dedupe rule, JSON ↔ Firestore |
+| `cloud/SyncPolicy.kt` | scheduling, worker outcome, `SyncGate`, `SyncSeed`, `SyncReport` |
+| `memory/MemoryEviction.kt` | which facts the cap drops |
 | `ui/settings/CloudSyncSection.kt` | the Settings area |
 | `data/db/Queries.kt`, `Daos.kt`, `SyncMigrations.kt` | tombstone SQL, outbox table, migrations |
