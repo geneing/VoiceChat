@@ -2,7 +2,6 @@ package com.voicechat.assistant.cloud
 
 import android.content.Context
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.FirebaseFirestore
@@ -12,22 +11,22 @@ import com.voicechat.assistant.core.LogCategory
 import com.voicechat.assistant.data.db.AppDatabase
 import com.voicechat.assistant.data.prefs.SettingsRepository
 import com.voicechat.assistant.sync.DevicePresence
-import com.voicechat.assistant.sync.OutboxEntry
-import com.voicechat.assistant.sync.OutboxOp
 import com.voicechat.assistant.sync.PullReport
+import com.voicechat.assistant.sync.SettingsPayload
 import com.voicechat.assistant.sync.SettingsSync
+import com.voicechat.assistant.sync.SkewClock
 import com.voicechat.assistant.sync.SyncCollection
 import com.voicechat.assistant.sync.SyncEngine
 import com.voicechat.assistant.sync.SyncKey
 import com.voicechat.assistant.sync.SyncMapper
 import com.voicechat.assistant.sync.SyncRecord
 import com.voicechat.assistant.sync.SyncRemoteException
-import com.voicechat.assistant.sync.SettingsPayload
-import com.voicechat.assistant.sync.SkewClock
+import com.voicechat.assistant.sync.VersionStamp
 import com.voicechat.assistant.tutor.ConversationMode
 import com.voicechat.assistant.tutor.TutorStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 
 /** The signed-in person, as far as the UI needs to know. */
 data class SignedInAccount(
@@ -58,7 +58,10 @@ sealed interface SyncRunResult {
  * It owns the Firebase handles, but only ever creates them when the build is
  * configured and sign-in is registered ([CloudSyncAvailability]). A signed-out
  * or unconfigured build therefore makes no Firestore call at all — the cycle
- * returns before it builds a remote, and the listeners are never registered.
+ * returns before it builds a remote, the listeners are never registered, and the
+ * recorders' gate keeps the outbox empty.
+ *
+ * Every cycle runs on [Dispatchers.IO]; the UI only collects state.
  *
  * Concurrency: one cycle at a time ([cycleMutex]) and one local application at a
  * time ([applyMutex]). Listener deliveries take only [applyMutex], so a live
@@ -75,14 +78,17 @@ class CloudSyncService(
     private val recorders: Map<ConversationMode, SyncRecorder>,
     private val defaultDeviceName: String,
     private val scope: CoroutineScope,
+    private val clock: SkewClock = SkewClock(),
 ) {
 
     private companion object {
-        /** How long a tombstone is kept when a device never comes back (see TombstonePolicy). */
+        /** How many tombstones one purge batch may look at. */
         const val TOMBSTONE_PURGE_BATCH = 100
+
+        /** A seed walks the whole local library; this is its page size. */
+        const val SEED_BATCH = 5_000
     }
 
-    private val clock = SkewClock()
     private val cycleMutex = Mutex()
     private val applyMutex = Mutex()
 
@@ -108,20 +114,20 @@ class CloudSyncService(
     private var listeners = mutableListOf<ListenerRegistration>()
     private var started = false
 
-    private val localSources: CompositeSyncLocalSource by lazy {
-        val byMode = ConversationMode.entries.associateWith { mode ->
+    private val localByMode: Map<ConversationMode, RoomSyncLocalSource> by lazy {
+        ConversationMode.entries.associateWith { mode ->
             RoomSyncLocalSource(
                 db = databases.getValue(mode),
                 mode = mode,
                 onQueueDelete = { key ->
                     // A duplicate that lost the merge is deleted on the server too.
                     val recorder = recorders[mode]
-                    if (recorder != null) {
+                    if (recorder != null && recorder.enabled) {
                         val at = recorder.stamp()
                         outbox.enqueue(
-                            OutboxEntry(
+                            com.voicechat.assistant.sync.OutboxEntry(
                                 key = key,
-                                op = OutboxOp.DELETE,
+                                op = com.voicechat.assistant.sync.OutboxOp.DELETE,
                                 updatedAt = at.updatedAt,
                                 updatedBy = at.updatedBy,
                                 enqueuedAt = at.updatedAt,
@@ -131,8 +137,11 @@ class CloudSyncService(
                 },
             )
         }
+    }
+
+    private val localSources: CompositeSyncLocalSource by lazy {
         CompositeSyncLocalSource(
-            byMode = byMode,
+            byMode = localByMode,
             progress = TutorProgressLocalSource(tutorStore),
         )
     }
@@ -140,6 +149,14 @@ class CloudSyncService(
     val isConfigured: Boolean get() = availability.isConfigured()
     val isSignInReady: Boolean get() = availability.isSignInReady()
     val isSignedIn: Boolean get() = _account.value != null
+
+    /**
+     * The signed-in state a worker should trust: the auth listener can be a beat
+     * behind a cold start, and a worker that only read [isSignedIn] would report
+     * "signed out" (success) instead of retrying a failed first sync.
+     */
+    val isSignedInNow: Boolean
+        get() = AccountPresence.isSignedIn(_account.value?.uid, authOrNull()?.currentUser?.uid)
 
     // ---- lifecycle ---------------------------------------------------------
 
@@ -152,9 +169,8 @@ class CloudSyncService(
             _deviceName.value = device.deviceName
             _lastSyncAt.value = device.lastSyncAt
             _status.value = availability.status()
+            updateRecorderGate()
 
-            // Offline queue -> schedule a one-shot upload as soon as something is
-            // waiting. The collector runs for the life of the process.
             launch {
                 outbox.pending.collect { count ->
                     if (count > 0 && isSignInReady && isSignedIn) {
@@ -180,14 +196,13 @@ class CloudSyncService(
 
     fun onAppStart() {
         scope.launch {
-            val device = state.snapshot()
             if (SyncScheduling.shouldSyncOnStart(isSignInReady, isSignedIn)) {
                 syncNow(SyncTrigger.START)
             } else {
                 AppLog.debug(
                     LogCategory.SYNC,
                     "Start sync skipped",
-                    "configured=${isSignInReady} signedIn=$isSignedIn last=${device.lastSyncAt}",
+                    "configured=$isSignInReady signedIn=$isSignedIn",
                 )
             }
         }
@@ -236,7 +251,7 @@ class CloudSyncService(
             null
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (error: FirebaseAuthException) {
+        } catch (error: com.google.firebase.auth.FirebaseAuthException) {
             AppLog.warn(LogCategory.SYNC, "Google sign-in failed", error.errorCode)
             CloudSyncMessages.forSignInError(null)
         } catch (error: Exception) {
@@ -245,14 +260,15 @@ class CloudSyncService(
         }
     }
 
-    suspend fun signOut() {
+    suspend fun signOut() = withContext(Dispatchers.IO) {
         runCatching { authOrNull()?.signOut() }
         stopListeners()
         _account.value = null
+        updateRecorderGate()
         _status.value = availability.status()
         // The queue belongs to the account: never upload one person's changes into
         // another's, and never leave a stale change to be attributed later. The
-        // rows themselves stay, so the app looks exactly as it did.
+        // rows and the seed cursor stay, so a later sign-in can seed what remains.
         outbox.clear()
         state.clearCursors()
         _lastSyncAt.value = 0L
@@ -260,51 +276,69 @@ class CloudSyncService(
         AppLog.info(LogCategory.SYNC, "Signed out of cloud sync")
     }
 
-    suspend fun renameDevice(name: String) {
+    suspend fun renameDevice(name: String) = withContext(Dispatchers.IO) {
         state.setDeviceName(name)
         _deviceName.value = state.snapshot().deviceName
-        val uid = _account.value?.uid ?: return
-        val remote = remoteOrNull(uid) ?: return
-        runCatching { remote.touchDevice(state.snapshot().deviceId, _deviceName.value, System.currentTimeMillis()) }
+        val uid = _account.value?.uid ?: return@withContext
+        val remote = remoteOrNull(uid) ?: return@withContext
+        try {
+            remote.touchDevice(
+                deviceId = state.snapshot().deviceId,
+                deviceName = _deviceName.value,
+                email = _account.value?.email,
+                displayName = _account.value?.displayName,
+                now = clock.now(),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: SyncRemoteException) {
+            AppLog.warn(LogCategory.SYNC, "Could not rename the device on the account", error.message)
+        }
     }
 
     // ---- the cycle ---------------------------------------------------------
 
-    suspend fun syncNow(trigger: SyncTrigger = SyncTrigger.MANUAL): SyncRunResult {
-        if (!availability.isSignInReady()) return SyncRunResult.NotConfigured
-        val uid = _account.value?.uid ?: authOrNull()?.currentUser?.uid ?: return SyncRunResult.SignedOut
-        if (!cycleMutex.tryLock()) return SyncRunResult.AlreadyRunning
-        _busy.value = true
-        _status.value = _status.value.copy(state = CloudSyncState.SYNCING)
-        return try {
-            runCycle(uid)
-            val at = System.currentTimeMillis()
-            state.setLastSync(at)
-            _lastSyncAt.value = at
-            _status.value = readyStatus(at)
-            AppLog.info(
-                LogCategory.SYNC,
-                "Sync finished",
-                "trigger=$trigger pending=${outbox.pendingCount()}",
-            )
-            SyncRunResult.Success
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: SyncRemoteException) {
-            fail(error.message ?: "sync failed", error.retryable)
-        } catch (error: com.google.firebase.firestore.FirebaseFirestoreException) {
-            // Permission denied and a stale token cannot be fixed by retrying.
-            val failure = CloudSyncMessages.forFirestoreCode(error.code.name, error.message)
-            _status.value = _status.value.copy(state = CloudSyncState.ERROR, message = failure.message)
-            AppLog.warn(LogCategory.SYNC, "Sync failed", "${error.code.name} retryable=${failure.retryable}")
-            SyncRunResult.Failure(failure.message, failure.retryable)
-        } catch (error: Exception) {
-            fail(error.message ?: error.javaClass.simpleName, retryable = true)
-        } finally {
-            cycleMutex.unlock()
-            _busy.value = false
+    suspend fun syncNow(trigger: SyncTrigger = SyncTrigger.MANUAL): SyncRunResult =
+        withContext(Dispatchers.IO) {
+            if (!availability.isSignInReady()) return@withContext SyncRunResult.NotConfigured
+            val uid = _account.value?.uid
+                ?: authOrNull()?.currentUser?.uid
+                ?: return@withContext SyncRunResult.SignedOut
+            if (!cycleMutex.tryLock()) return@withContext SyncRunResult.AlreadyRunning
+            _busy.value = true
+            _status.value = _status.value.copy(state = CloudSyncState.SYNCING)
+            try {
+                runCycle(uid)
+                val at = System.currentTimeMillis()
+                state.setLastSync(at)
+                _lastSyncAt.value = at
+                _status.value = readyStatus(at)
+                AppLog.info(
+                    LogCategory.SYNC,
+                    "Sync finished",
+                    "trigger=$trigger pending=${outbox.pendingCount()}",
+                )
+                // Something was written while this cycle ran, or an entry was
+                // rejected and stays queued: ask for one more pass.
+                if (outbox.pendingCount() > 0) SyncWorker.enqueueOneShot(context)
+                SyncRunResult.Success
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SyncRemoteException) {
+                fail(error.message ?: "sync failed", error.retryable)
+            } catch (error: com.google.firebase.firestore.FirebaseFirestoreException) {
+                // Defensive: the adapter translates these, but the cycle also
+                // touches the SDK directly through the listeners' registration.
+                val failure = CloudSyncMessages.forFirestoreCode(error.code.name, error.message)
+                _status.value = _status.value.copy(state = CloudSyncState.ERROR, message = failure.message)
+                SyncRunResult.Failure(failure.message, failure.retryable)
+            } catch (error: Exception) {
+                fail(error.message ?: error.javaClass.simpleName, retryable = true)
+            } finally {
+                cycleMutex.unlock()
+                _busy.value = false
+            }
         }
-    }
 
     private fun fail(detail: String, retryable: Boolean): SyncRunResult.Failure {
         val message = CloudSyncMessages.forSyncError(detail)
@@ -325,21 +359,31 @@ class CloudSyncService(
             ?: throw SyncRemoteException("Firebase is not available", retryable = false)
         val engine = SyncEngine(remote, localSources, outbox, clock)
         val device = state.ensureDevice(defaultDeviceName)
-        remote.touchDevice(device.deviceId, device.deviceName, System.currentTimeMillis())
+        remote.touchDevice(
+            deviceId = device.deviceId,
+            deviceName = device.deviceName,
+            email = _account.value?.email,
+            displayName = _account.value?.displayName,
+            now = clock.now(),
+        )
 
         pullSettings(remote)
 
         val plan = SyncPlan.cycle()
         val watermarks = state.snapshot().watermarks.toMutableMap()
+        val reports = mutableListOf<PullReport>()
 
-        val progress = engine.pull(
-            SyncCollection.TUTOR_PROGRESS,
-            ConversationMode.SPANISH_TUTOR,
-            since = watermarks[CloudStateCodec.watermarkKey(
+        val progress = applyMutex.withLock {
+            engine.pull(
                 SyncCollection.TUTOR_PROGRESS,
                 ConversationMode.SPANISH_TUTOR,
-            )] ?: 0L,
-        )
+                since = watermarks[CloudStateCodec.watermarkKey(
+                    SyncCollection.TUTOR_PROGRESS,
+                    ConversationMode.SPANISH_TUTOR,
+                )] ?: 0L,
+            )
+        }
+        reports += progress
         recordWatermark(watermarks, progress)
 
         plan.targets.forEach { target ->
@@ -350,14 +394,29 @@ class CloudSyncService(
                     since = watermarks[CloudStateCodec.watermarkKey(target.collection, target.mode)] ?: 0L,
                 )
             }
+            reports += report
             recordWatermark(watermarks, report)
         }
 
         state.setWatermarks(watermarks)
+        // Counts what a pull kept and superseded, so a conflict is visible in the
+        // log instead of being silently lost.
+        AppLog.debug(LogCategory.SYNC, "Pull report", SyncReport.summary(reports))
+
+        // Everything this device had before sign-in (and everything written while
+        // signed out) goes into the outbox once, before the first flush.
+        seed(uid, remote)
 
         // Push after pulling, so a change made here is compared with what is
         // actually on the server (the write transaction re-checks anyway).
         val flush = engine.flush()
+        if (flush.skipped > 0) {
+            AppLog.warn(
+                LogCategory.SYNC,
+                "Skipped ${flush.skipped} document(s) the server refused",
+                flush.lastError,
+            )
+        }
         if (flush.failed > 0) {
             throw SyncRemoteException(flush.lastError ?: "upload failed", retryable = true)
         }
@@ -379,12 +438,88 @@ class CloudSyncService(
             .toSet()
         val merged = SettingsSync.merge(local, localStamps, payload, pendingFields)
         if (merged.accepted.isEmpty()) return
-        settings.applyRemote { merged.settings }
+        // Only the accepted fields are written, inside the repository's edit.
+        val values = merged.accepted.mapNotNull { wire ->
+            payload.fields[wire]?.let { value -> wire to value.v }
+        }.toMap()
+        settings.applyRemoteFields(values)
         val applied = merged.accepted.mapNotNull { wire ->
             payload.fields[wire]?.let { value -> wire to value }
         }.toMap()
         recorders[ConversationMode.ASSISTANT]?.settingsApplied(applied)
         AppLog.info(LogCategory.SYNC, "Applied ${applied.size} setting(s) from the account")
+    }
+
+    /**
+     * The seed step: upload what this device already had, and what it wrote while
+     * signed out. The cursor is per account, so the first sign-in seeds everything
+     * and a later one only seeds what is newer.
+     */
+    private suspend fun seed(uid: String, remote: FirestoreSyncRemote) {
+        val cursor = state.seedCursor(uid)
+        val startedAt = clock.now()
+        var queued = 0
+
+        ConversationMode.entries.forEach { mode ->
+            val recorder = recorders[mode] ?: return@forEach
+            val source = localByMode[mode] ?: return@forEach
+            val stamp = recorder.stamp()
+            SyncPlan.recordCollections.forEach { collection ->
+                val rows = source.list(collection, mode, since = 0L, limit = SEED_BATCH)
+                SyncSeed.rowsToQueue(rows, cursor).forEach { record ->
+                    recorder.seed(
+                        if (record.updatedBy.isBlank()) {
+                            record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
+                        } else {
+                            record
+                        },
+                    )
+                    queued++
+                }
+            }
+        }
+
+        tutorStore.syncRecord()?.let { record ->
+            if (record.updatedAt > cursor) {
+                val recorder = recorders[ConversationMode.SPANISH_TUTOR]
+                val stamp = recorder?.stamp()
+                if (recorder != null && stamp != null) {
+                    recorder.seed(
+                        if (record.updatedBy.isBlank()) {
+                            record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
+                        } else {
+                            record
+                        },
+                    )
+                    queued++
+                }
+            }
+        }
+
+        val accountFields = runCatchingSettings { remote.readSettings()?.fields?.keys.orEmpty() }
+        val recorder = recorders[ConversationMode.ASSISTANT]
+        if (recorder != null && accountFields != null) {
+            val stamp = recorder.stamp()
+            val toQueue = SyncSeed.settingsToQueue(
+                localSnapshot = SettingsSync.snapshot(settings.current()),
+                stamps = state.snapshot().settingsStamps,
+                accountFields = accountFields,
+                cursor = cursor,
+            )
+            toQueue.forEach { (wire, value) ->
+                recorder.seedSetting(wire, value, stamp)
+                queued++
+            }
+        }
+
+        state.markSeeded(uid, startedAt)
+        if (queued > 0) {
+            AppLog.info(
+                LogCategory.SYNC,
+                "Seeded $queued local change(s) for this account",
+                "cursor=$cursor",
+            )
+        }
     }
 
     private fun recordWatermark(watermarks: MutableMap<String, Long>, report: PullReport) {
@@ -394,13 +529,32 @@ class CloudSyncService(
         if (next > current) watermarks[key] = next
     }
 
+    /**
+     * Only purges when the account's device list was actually read: an empty list
+     * is a single-device account, but an unreadable list may be hiding a device
+     * that would re-upload a deleted row. The 90-day backstop in
+     * [com.voicechat.assistant.sync.TombstonePolicy] still applies.
+     */
     private suspend fun purgeTombstones(engine: SyncEngine, remote: FirestoreSyncRemote) {
-        val devices: List<DevicePresence> = runCatching { remote.devices() }.getOrDefault(emptyList())
+        val devices: List<DevicePresence>? = try {
+            remote.devices()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: SyncRemoteException) {
+            AppLog.warn(LogCategory.SYNC, "Device list unreadable; skipping the tombstone purge", error.message)
+            null
+        }
+        if (devices == null) {
+            AppLog.debug(LogCategory.SYNC, "Tombstone purge skipped", "no device list")
+            return
+        }
         SyncPlan.recordCollections.forEach { collection ->
             ConversationMode.entries.forEach { mode ->
-                runCatching {
+                try {
                     engine.purgeTombstones(collection, mode, devices, TOMBSTONE_PURGE_BATCH)
-                }.onFailure { error ->
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: SyncRemoteException) {
                     AppLog.warn(LogCategory.SYNC, "Tombstone purge skipped", error.message)
                 }
             }
@@ -413,17 +567,25 @@ class CloudSyncService(
         if (user == null) {
             stopListeners()
             _account.value = null
+            updateRecorderGate()
             _status.value = availability.status()
             return
         }
         val account = SignedInAccount(user.uid, user.email, user.displayName)
         val changed = _account.value?.uid != account.uid
         _account.value = account
+        updateRecorderGate()
         _status.value = readyStatus()
         if (changed) {
             startListeners(account.uid)
         }
         syncNow(SyncTrigger.START)
+    }
+
+    /** The queue is only open while a configured account is signed in. */
+    private fun updateRecorderGate() {
+        val open = SyncGate.shouldQueue(isSignInReady, isSignedIn)
+        recorders.values.forEach { it.enabled = open }
     }
 
     private fun startListeners(uid: String) {
@@ -476,7 +638,15 @@ class CloudSyncService(
     }
 
     private fun stopListeners() {
-        listeners.forEach { runCatching { it.remove() } }
+        listeners.forEach { registration ->
+            try {
+                registration.remove()
+            } catch (error: Exception) {
+                // A listener on a closed client is already gone; removing it cannot
+                // fail in a way that matters. Cancellation is not involved here.
+                AppLog.debug(LogCategory.SYNC, "Listener removal failed", error.message)
+            }
+        }
         listeners = mutableListOf()
     }
 
@@ -488,6 +658,16 @@ class CloudSyncService(
     private fun remoteOrNull(uid: String): FirestoreSyncRemote? {
         if (!availability.isSignInReady()) return null
         return runCatching { FirestoreSyncRemote(FirebaseFirestore.getInstance(), uid) }.getOrNull()
+    }
+
+    /** A read used by the seed; a failure means "the account has no settings yet". */
+    private suspend inline fun <T> runCatchingSettings(crossinline block: suspend () -> T): T? = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: SyncRemoteException) {
+        AppLog.warn(LogCategory.SYNC, "Could not read the account settings for the seed", error.message)
+        null
     }
 }
 

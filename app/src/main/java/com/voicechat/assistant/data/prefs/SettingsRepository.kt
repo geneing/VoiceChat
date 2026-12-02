@@ -323,13 +323,19 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * Applies values that came from another device. Unlike [update] it does not
-     * queue them again — they are already on the server, and re-uploading a
-     * pulled value is the shortest path to a sync loop.
+     * Applies values that came from another device.
+     *
+     * Only the named fields are written, inside the same `edit` that reads the
+     * current settings: a snapshot taken outside it would silently revert every
+     * other setting changed in that window (the API key included). It does not
+     * queue the values again — they are already on the server.
      */
-    suspend fun applyRemote(transform: (AppSettings) -> AppSettings) {
+    suspend fun applyRemoteFields(values: Map<String, String>) {
+        if (values.isEmpty()) return
         context.dataStore.edit { prefs ->
-            writeAll(prefs, transform(toSettings(prefs)))
+            val current = toSettings(prefs)
+            val next = com.voicechat.assistant.sync.SettingsSync.applyFields(current, values)
+            writeAll(prefs, next)
         }
     }
 

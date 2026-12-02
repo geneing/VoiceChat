@@ -54,11 +54,19 @@ class AppContainer(context: Context) {
     /** The durable upload queue, in the assistant database (it is account-level). */
     val outbox: OutboxStore by lazy { OutboxStore(database.syncOutboxDao()) }
 
+    /**
+     * One clock for the whole sync layer: the offset learned from a pull must
+     * apply to the next local edit, which is only true when the recorders and the
+     * service share the instance.
+     */
+    private val syncClock = com.voicechat.assistant.sync.SkewClock()
+
     val assistantRecorder: SyncRecorder by lazy {
         SyncRecorder(
             outbox = outbox,
             state = cloudState,
             mode = ConversationMode.ASSISTANT,
+            clock = syncClock,
             defaultDeviceName = ::deviceModelName,
         )
     }
@@ -68,6 +76,7 @@ class AppContainer(context: Context) {
             outbox = outbox,
             state = cloudState,
             mode = ConversationMode.SPANISH_TUTOR,
+            clock = syncClock,
             defaultDeviceName = ::deviceModelName,
         )
     }
@@ -90,6 +99,7 @@ class AppContainer(context: Context) {
             ),
             defaultDeviceName = deviceModelName(),
             scope = syncScope,
+            clock = syncClock,
         )
     }
 

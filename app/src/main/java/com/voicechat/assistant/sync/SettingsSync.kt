@@ -285,6 +285,16 @@ object SettingsSync {
         d = deviceId,
     )
 
+    /** Applies a batch of wire values, leaving every other preference untouched. */
+    fun applyFields(settings: AppSettings, values: Map<String, String>): AppSettings {
+        var result = settings
+        values.forEach { (wire, value) ->
+            val preference = SyncedPreference.fromWire(wire) ?: return@forEach
+            result = apply(result, preference, value)
+        }
+        return result
+    }
+
     /**
      * Merges the server's settings document into this device's.
      *

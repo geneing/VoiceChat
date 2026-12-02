@@ -34,6 +34,10 @@ data class CloudState(
     /** Per-field settings clocks, so an offline edit is not overwritten by an older remote one. */
     val settingsStamps: Map<String, PreferenceValue> = emptyMap(),
     val lastSyncAt: Long = 0L,
+    /** The account whose existing data was seeded into the outbox. */
+    val seededUid: String = "",
+    /** Newest local `updatedAt` already seeded for [seededUid]. */
+    val seededUntil: Long = 0L,
 )
 
 /**
@@ -52,6 +56,8 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         val watermarksKey = stringPreferencesKey("watermarks")
         val settingsStampsKey = stringPreferencesKey("settings_stamps")
         val lastSyncKey = stringPreferencesKey("last_sync_at")
+        val seededUidKey = stringPreferencesKey("seeded_uid")
+        val seededUntilKey = stringPreferencesKey("seeded_until")
     }
 
     val state: Flow<CloudState> = data.data.map { prefs ->
@@ -61,6 +67,8 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
             watermarks = CloudStateCodec.decodeWatermarks(prefs[watermarksKey]),
             settingsStamps = CloudStateCodec.decodeStamps(prefs[settingsStampsKey]),
             lastSyncAt = prefs[lastSyncKey]?.toLongOrNull() ?: 0L,
+            seededUid = prefs[seededUidKey].orEmpty(),
+            seededUntil = prefs[seededUntilKey]?.toLongOrNull() ?: 0L,
         )
     }
 
@@ -88,6 +96,8 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
                 watermarks = CloudStateCodec.decodeWatermarks(prefs[watermarksKey]),
                 settingsStamps = CloudStateCodec.decodeStamps(prefs[settingsStampsKey]),
                 lastSyncAt = prefs[lastSyncKey]?.toLongOrNull() ?: 0L,
+                seededUid = prefs[seededUidKey].orEmpty(),
+                seededUntil = prefs[seededUntilKey]?.toLongOrNull() ?: 0L,
             )
         }
         return created ?: snapshot()
@@ -111,12 +121,31 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         data.edit { it[lastSyncKey] = at.toString() }
     }
 
+    /**
+     * How far this device's data has been seeded into an account. A different uid
+     * seeds from the beginning, which is what makes "sign in and everything is
+     * backed up" true for data that existed before the first sign-in.
+     */
+    suspend fun seedCursor(uid: String): Long {
+        val prefs = data.data.first()
+        return if (prefs[seededUidKey] == uid) prefs[seededUntilKey]?.toLongOrNull() ?: 0L else 0L
+    }
+
+    suspend fun markSeeded(uid: String, until: Long) {
+        data.edit { prefs ->
+            prefs[seededUidKey] = uid
+            prefs[seededUntilKey] = until.toString()
+        }
+    }
+
     /** Sign-out keeps the device identity (the name and the id are the device's) but forgets cursors. */
     suspend fun clearCursors() {
         data.edit { prefs ->
             prefs.remove(watermarksKey)
             prefs.remove(settingsStampsKey)
             prefs.remove(lastSyncKey)
+            // The seed cursor stays: the same account must not re-upload the whole
+            // library after a sign-out/sign-in cycle.
         }
     }
 }

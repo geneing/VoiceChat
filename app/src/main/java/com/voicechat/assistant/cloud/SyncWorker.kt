@@ -40,7 +40,7 @@ class SyncWorker(
         return when (
             SyncWorkerPolicy.decide(
                 configured = cloud.isSignInReady,
-                signedIn = cloud.isSignedIn,
+                signedIn = cloud.isSignedInNow,
                 error = failure?.message,
                 retryable = failure?.retryable == true,
             )
@@ -96,9 +96,14 @@ class SyncWorker(
                     TimeUnit.SECONDS,
                 )
                 .build()
+            // KEEP, not REPLACE: REPLACE would cancel a worker that is currently
+            // uploading when a new change is queued, throwing away that run. A
+            // change made during a run is picked up by the next enqueue (the
+            // service asks for one when work is still pending) or by the
+            // periodic/foreground trigger.
             WorkManager.getInstance(context).enqueueUniqueWork(
                 IMMEDIATE_NAME,
-                ExistingWorkPolicy.REPLACE,
+                ExistingWorkPolicy.KEEP,
                 request,
             )
         }

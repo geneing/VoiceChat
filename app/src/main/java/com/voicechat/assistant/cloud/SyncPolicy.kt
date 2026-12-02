@@ -116,3 +116,70 @@ object SyncWorkerPolicy {
         else -> WorkerOutcome.GIVE_UP
     }
 }
+
+/**
+ * Whether a local write should be queued for upload right now.
+ *
+ * A signed-out or unconfigured install must behave exactly like the app before
+ * cloud sync existed: every write is still stamped locally, but nothing is put in
+ * the queue, because nothing would ever drain it and the queue would grow to its
+ * cap. What was written meanwhile is picked up by the seed step on the next
+ * sign-in ([SyncSeed]).
+ */
+object SyncGate {
+
+    fun shouldQueue(configured: Boolean, signedIn: Boolean): Boolean = configured && signedIn
+}
+
+/**
+ * The signed-in state used for scheduling. `cached` is the account the auth
+ * listener last reported, `authUid` is what Firebase holds right now: the
+ * listener runs a moment after sign-in and after a cold start, so a worker that
+ * only looked at `cached` would report "signed out" and return success instead of
+ * retrying a failed first sync.
+ */
+object AccountPresence {
+
+    fun isSignedIn(cachedUid: String?, authUid: String?): Boolean =
+        cachedUid != null || authUid != null
+}
+
+/**
+ * The seed: the first cycle for an account uploads everything this device already
+ * has, and a later sign-in re-uploads whatever was written while signed out.
+ *
+ * `cursor` is the newest local `updatedAt` already seeded for this account (0 for
+ * a new account). Rows and settings newer than it are queued; settings the
+ * account has never seen are queued too, because their local stamps may predate
+ * the cursor.
+ */
+object SyncSeed {
+
+    fun rowsToQueue(rows: List<com.voicechat.assistant.sync.SyncRecord>, cursor: Long):
+        List<com.voicechat.assistant.sync.SyncRecord> = rows.filter { it.updatedAt > cursor }
+
+    fun settingsToQueue(
+        localSnapshot: Map<String, String>,
+        stamps: Map<String, com.voicechat.assistant.sync.PreferenceValue>,
+        accountFields: Set<String>,
+        cursor: Long,
+    ): Map<String, String> = localSnapshot.filter { (wire, _) ->
+        val stamp = stamps[wire]?.t ?: 0L
+        stamp > cursor || wire !in accountFields
+    }
+}
+
+/**
+ * One log line per cycle instead of silence: the pull already counts what it
+ * applied, what it kept and what it superseded, and phase 3 turns these numbers
+ * into a screen.
+ */
+object SyncReport {
+
+    fun summary(reports: List<com.voicechat.assistant.sync.PullReport>): String =
+        reports.joinToString("; ") { report ->
+            val name = "${report.collection.wire}/${com.voicechat.assistant.sync.SyncPaths.modeKey(report.mode)}"
+            "$name applied=${report.applied} kept=${report.keptLocal} " +
+                "superseded=${report.supersededLocal} tombstones=${report.tombstones}"
+        }
+}
