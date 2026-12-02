@@ -25,31 +25,56 @@ plugins {
  * and one for `com.voicechat.assistant`, but this is a private debug build with
  * no release signing, so only the debug variant is configured.
  *
- * A project in the console can exist before Google Sign-In is usable: the
- * console only writes an `oauth_client` entry for a client after an Android app
- * (package + SHA-1) is registered. `FIREBASE_SIGN_IN_READY` reads that out of
- * the JSON so the app can say "sign-in is not registered yet" instead of letting
- * a sign-in attempt fail with a raw ApiException.
+ * A project in the console can exist before Google Sign-In is usable. The
+ * console writes an `oauth_client` entry only after an Android app (package +
+ * SHA-1) is registered, and Google Sign-In also needs the web client that
+ * produces the generated `default_web_client_id` resource. `FIREBASE_SIGN_IN_READY`
+ * reads both out of the JSON for the package this variant installs as, so a
+ * half-configured file is reported as "sign-in is not registered yet" instead of
+ * letting a sign-in attempt fail with a raw ApiException.
  */
+val appId = "com.voicechat.assistant"
+val debugApplicationId = "$appId.debug"
 val googleServicesJson = rootProject.file("secrets/google-services.json")
 val firebaseConfigured = googleServicesJson.isFile
-val debugApplicationId = "com.voicechat.assistant.debug"
 
-/** True when the JSON has an OAuth client for the debug package. Never logs the file. */
-val firebaseSignInReady: Boolean = run {
-    if (!firebaseConfigured) return@run false
+/**
+ * `ready` is true when the JSON has, for [debugApplicationId]: an Android OAuth
+ * client (`client_type` 1) with a certificate hash and a web client
+ * (`client_type` 3). [reason] is a one-line explanation for the build log; it
+ * never contains anything from the file except what is missing.
+ */
+val firebaseSignIn: Pair<Boolean, String> = run {
+    if (!firebaseConfigured) return@run Pair(false, "no secrets/google-services.json")
     runCatching {
         val root = groovy.json.JsonSlurper().parse(googleServicesJson) as Map<*, *>
         val clients = root["client"] as? List<*> ?: emptyList<Any>()
-        clients.any { raw ->
-            val client = raw as? Map<*, *> ?: return@any false
-            val packageName = ((client["client_info"] as? Map<*, *>)
-                ?.get("android_client_info") as? Map<*, *>)?.get("package_name") as? String
-            val oauthClients = client["oauth_client"] as? List<*>
-            packageName == debugApplicationId && !oauthClients.isNullOrEmpty()
+        val client = clients
+            .mapNotNull { it as? Map<*, *> }
+            .firstOrNull { candidate ->
+                val packageName = ((candidate["client_info"] as? Map<*, *>)
+                    ?.get("android_client_info") as? Map<*, *>)?.get("package_name") as? String
+                packageName == debugApplicationId
+            } ?: return@runCatching Pair(false, "no client for $debugApplicationId")
+
+        val oauthClients = (client["oauth_client"] as? List<*> ?: emptyList<Any>())
+            .mapNotNull { it as? Map<*, *> }
+        val androidClient = oauthClients.any { entry ->
+            (entry["client_type"] as? Number)?.toInt() == 1 &&
+                ((entry["android_info"] as? Map<*, *>)?.get("certificate_hash") as? String)
+                    ?.isNotBlank() == true
         }
-    }.getOrDefault(false)
+        val webClient = oauthClients.any { entry ->
+            (entry["client_type"] as? Number)?.toInt() == 3
+        }
+        when {
+            !androidClient -> Pair(false, "no Android OAuth client for $debugApplicationId")
+            !webClient -> Pair(false, "no web OAuth client (default_web_client_id)")
+            else -> Pair(true, "Android and web OAuth clients present")
+        }
+    }.getOrDefault(Pair(false, "secrets/google-services.json is unreadable"))
 }
+val firebaseSignInReady: Boolean = firebaseSignIn.first
 
 val debugGoogleServices = file("src/debug/google-services.json")
 if (firebaseConfigured) {
@@ -68,10 +93,12 @@ if (firebaseConfigured) {
     tasks.matching { it.name == "processReleaseGoogleServices" }.configureEach { enabled = false }
     logger.lifecycle(
         "VoiceChat: Firebase configured from secrets/google-services.json " +
-            "(debug variant, Google Sign-In " +
-            (if (firebaseSignInReady) "registered)" else "NOT registered: no OAuth client)"),
+            "(debug variant, Google Sign-In: ${firebaseSignIn.second})",
     )
 } else {
+    // A stale copy from an earlier configured build must not survive: if the
+    // secret was removed, the next build should not be able to pick it up.
+    if (debugGoogleServices.exists()) debugGoogleServices.delete()
     logger.lifecycle("VoiceChat: no secrets/google-services.json; cloud sync is not configured.")
 }
 
@@ -134,7 +161,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.voicechat.assistant"
+        applicationId = appId
         minSdk = 26
         targetSdk = 36
         versionCode = 1

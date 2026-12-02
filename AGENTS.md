@@ -541,10 +541,10 @@ anything here. Summary:
 - **Availability is decided at build time, never by probing Firebase.**
   `CloudSyncAvailability` (`cloud/`) answers `NOT_CONFIGURED` (no
   `secrets/google-services.json`), `SIGN_IN_NOT_REGISTERED` (project exists but
-  the JSON has no `oauth_client`, so sign-in cannot complete) or `SIGNED_OUT`
-  (ready). All user-facing text comes from `CloudSyncMessages`; a raw
-  `ApiException` never reaches the UI. None of the states may crash or fail the
-  build.
+  the JSON has no Android OAuth client *and* web client for the running package,
+  so sign-in cannot complete) or `SIGNED_OUT` (ready). All user-facing text comes
+  from `CloudSyncMessages`; a raw `ApiException` never reaches the UI. None of
+  the states may crash or fail the build.
 - **The engine is pure** and in `sync/`: it knows `SyncRecord`s with a JSON body,
   not Firebase types. `SyncRemote`/`SyncLocalSource` are the seams phase 2
   implements (Firestore and Room). `MergeResolver` is the merge rule,

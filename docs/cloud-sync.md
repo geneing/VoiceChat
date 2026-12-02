@@ -473,12 +473,17 @@ seen. A missing watermark means "since the beginning" (a new device).
 | configured + sign-in ready | `SIGNED_OUT` | a Sign in button |
 
 `FIREBASE_SIGN_IN_READY` is computed at build time from
-`secrets/google-services.json`: true only when the client for
-`com.voicechat.assistant.debug` has a non-empty `oauth_client` array, which the
-console only writes after an Android app with a SHA-1 fingerprint is registered.
-`CloudSyncMessages.forSignInError(code)` maps the two ApiException codes that
-mean "misconfigured" (`10 DEVELOPER_ERROR`, `12500 SIGN_IN_FAILED`) to the same
-actionable sentence, so a raw exception string never reaches the UI.
+`secrets/google-services.json`, for the package the variant installs as
+(`com.voicechat.assistant.debug`): true only when that client entry has **both**
+an Android OAuth client (`client_type` 1, with a certificate hash — the console
+writes it only after an Android app with a SHA-1 is registered) **and** a web
+client (`client_type` 3, which is what makes the generated
+`default_web_client_id` resource exist). A file with only one of the two, or with
+a client for some other package, reports `SIGN_IN_NOT_REGISTERED` with the reason,
+so a half-configured project never looks ready. `CloudSyncMessages
+.forSignInError(code)` maps the two ApiException codes that mean "misconfigured"
+(`10 DEVELOPER_ERROR`, `12500 SIGN_IN_FAILED`) to the same actionable sentence, so
+a raw exception string never reaches the UI.
 
 The google-services plugin is applied only for the debug variant, from
 `app/src/debug/google-services.json` (copied from the git-ignored
