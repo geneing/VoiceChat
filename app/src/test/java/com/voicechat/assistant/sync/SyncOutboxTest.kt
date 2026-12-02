@@ -25,6 +25,28 @@ class SyncOutboxTest {
     }
 
     @Test
+    fun `a second edit by the same device in the same millisecond is kept`() {
+        val outbox = SyncOutbox()
+        outbox.enqueue(outboxEntry(updatedAt = 100, updatedBy = DEVICE_A, body = payload("first")))
+        assertEquals(
+            EnqueueResult.REPLACED,
+            outbox.enqueue(outboxEntry(updatedAt = 100, updatedBy = DEVICE_A, body = payload("second"))),
+        )
+        assertEquals("second", outbox.get(CHAT_KEY)?.payload?.get("text")?.toString()?.trim('"'))
+    }
+
+    @Test
+    fun `an edit from an older device loses a same-millisecond tie`() {
+        val outbox = SyncOutbox()
+        outbox.enqueue(outboxEntry(updatedAt = 100, updatedBy = "device-z"))
+        assertEquals(
+            EnqueueResult.IGNORED_STALE,
+            outbox.enqueue(outboxEntry(updatedAt = 100, updatedBy = "device-a")),
+        )
+        assertEquals("device-z", outbox.get(CHAT_KEY)?.updatedBy)
+    }
+
+    @Test
     fun `a delete replaces a pending upsert`() {
         val outbox = SyncOutbox()
         outbox.enqueue(outboxEntry(updatedAt = 100))

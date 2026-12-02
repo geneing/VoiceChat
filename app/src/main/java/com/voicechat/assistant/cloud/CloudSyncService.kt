@@ -21,6 +21,7 @@ import com.voicechat.assistant.sync.SyncKey
 import com.voicechat.assistant.sync.SyncMapper
 import com.voicechat.assistant.sync.SyncRecord
 import com.voicechat.assistant.sync.SyncRemoteException
+import com.voicechat.assistant.sync.SyncRemoteFailure
 import com.voicechat.assistant.sync.VersionStamp
 import com.voicechat.assistant.tutor.ConversationMode
 import com.voicechat.assistant.tutor.TutorStore
@@ -49,6 +50,9 @@ sealed interface SyncRunResult {
     data object NotConfigured : SyncRunResult
     data object SignedOut : SyncRunResult
     data object AlreadyRunning : SyncRunResult
+
+    /** A different account is signed in and the upload of the local library waits for the user. */
+    data object AwaitingConfirmation : SyncRunResult
     data class Failure(val message: String, val retryable: Boolean) : SyncRunResult
 }
 
@@ -85,8 +89,7 @@ class CloudSyncService(
         /** How many tombstones one purge batch may look at. */
         const val TOMBSTONE_PURGE_BATCH = 100
 
-        /** A seed walks the whole local library; this is its page size. */
-        const val SEED_BATCH = 5_000
+
     }
 
     private val cycleMutex = Mutex()
@@ -106,6 +109,14 @@ class CloudSyncService(
 
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    /**
+     * Set when a different account than the last one this device used is signed
+     * in: the local library is not uploaded until the user confirms which account
+     * receives it.
+     */
+    private val _pendingAccount = MutableStateFlow<SignedInAccount?>(null)
+    val pendingAccount: StateFlow<SignedInAccount?> = _pendingAccount.asStateFlow()
 
     /** Pending uploads, for the "changes waiting" line in Settings. */
     val pending: Flow<Int> = outbox.pending
@@ -149,6 +160,9 @@ class CloudSyncService(
     val isConfigured: Boolean get() = availability.isConfigured()
     val isSignInReady: Boolean get() = availability.isSignInReady()
     val isSignedIn: Boolean get() = _account.value != null
+
+    /** Entries still queued, used by the worker to ask for another attempt. */
+    suspend fun pendingCount(): Int = outbox.pendingCount()
 
     /**
      * The signed-in state a worker should trust: the auth listener can be a beat
@@ -264,6 +278,7 @@ class CloudSyncService(
         runCatching { authOrNull()?.signOut() }
         stopListeners()
         _account.value = null
+        _pendingAccount.value = null
         updateRecorderGate()
         _status.value = availability.status()
         // The queue belongs to the account: never upload one person's changes into
@@ -301,6 +316,7 @@ class CloudSyncService(
     suspend fun syncNow(trigger: SyncTrigger = SyncTrigger.MANUAL): SyncRunResult =
         withContext(Dispatchers.IO) {
             if (!availability.isSignInReady()) return@withContext SyncRunResult.NotConfigured
+            if (_pendingAccount.value != null) return@withContext SyncRunResult.AwaitingConfirmation
             val uid = _account.value?.uid
                 ?: authOrNull()?.currentUser?.uid
                 ?: return@withContext SyncRunResult.SignedOut
@@ -318,14 +334,34 @@ class CloudSyncService(
                     "Sync finished",
                     "trigger=$trigger pending=${outbox.pendingCount()}",
                 )
-                // Something was written while this cycle ran, or an entry was
-                // rejected and stays queued: ask for one more pass.
-                if (outbox.pendingCount() > 0) SyncWorker.enqueueOneShot(context)
+                // Nothing is scheduled from inside the cycle: an enqueue with
+                // ExistingWorkPolicy.KEEP is a no-op while this very worker runs, so
+                // the worker itself asks for another attempt when entries remain
+                // (see SyncWorker).
                 SyncRunResult.Success
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: SyncRemoteException) {
-                fail(error.message ?: "sync failed", error.retryable)
+                when (error.failure) {
+                    SyncRemoteFailure.ACCOUNT_DENIED -> {
+                        // Permission denied or a stale token: actionable text, no retry.
+                        val mapped = CloudSyncMessages.forFirestoreCode(error.code, error.message)
+                        _status.value = _status.value.copy(
+                            state = CloudSyncState.ERROR,
+                            message = mapped.message,
+                        )
+                        AppLog.warn(
+                            LogCategory.SYNC,
+                            "Sync refused by the account",
+                            "${error.code} ${error.message}",
+                        )
+                        SyncRunResult.Failure(mapped.message, mapped.retryable)
+                    }
+                    SyncRemoteFailure.MISCONFIGURED ->
+                        SyncRunResult.Failure(CloudSyncMessages.NOT_CONFIGURED, retryable = false)
+                            .also { _status.value = _status.value.copy(state = CloudSyncState.ERROR, message = CloudSyncMessages.NOT_CONFIGURED) }
+                    else -> fail(error.message ?: "sync failed", retryable = true)
+                }
             } catch (error: com.google.firebase.firestore.FirebaseFirestoreException) {
                 // Defensive: the adapter translates these, but the cycle also
                 // touches the SDK directly through the listeners' registration.
@@ -356,7 +392,7 @@ class CloudSyncService(
 
     private suspend fun runCycle(uid: String) {
         val remote = remoteOrNull(uid)
-            ?: throw SyncRemoteException("Firebase is not available", retryable = false)
+            ?: throw SyncRemoteException("Firebase is not available", SyncRemoteFailure.MISCONFIGURED)
         val engine = SyncEngine(remote, localSources, outbox, clock)
         val device = state.ensureDevice(defaultDeviceName)
         remote.touchDevice(
@@ -418,7 +454,19 @@ class CloudSyncService(
             )
         }
         if (flush.failed > 0) {
-            throw SyncRemoteException(flush.lastError ?: "upload failed", retryable = true)
+            if (flush.denied) {
+                // The account may not write at all: surface it, do not report success.
+                throw SyncRemoteException(
+                    flush.lastError ?: "the account may not write",
+                    SyncRemoteFailure.ACCOUNT_DENIED,
+                    code = flush.failureCode,
+                )
+            }
+            throw SyncRemoteException(
+                flush.lastError ?: "upload failed",
+                SyncRemoteFailure.TRANSIENT,
+                code = flush.failureCode,
+            )
         }
 
         purgeTombstones(engine, remote)
@@ -451,33 +499,41 @@ class CloudSyncService(
     }
 
     /**
-     * The seed step: upload what this device already had, and what it wrote while
-     * signed out. The cursor is per account, so the first sign-in seeds everything
-     * and a later one only seeds what is newer.
+     * The seed step: upload this device's existing library, and whatever it wrote
+     * while signed out.
+     *
+     * `SyncSeeder` pages forward from the account's cursor (so a library larger
+     * than one batch is seeded completely), refuses to run when the queue gate is
+     * closed (a worker that beats the auth listener), and only then is the cursor
+     * moved — a seed that queued nothing must not pretend the library is done.
      */
     private suspend fun seed(uid: String, remote: FirestoreSyncRemote) {
         val cursor = state.seedCursor(uid)
-        val startedAt = clock.now()
-        var queued = 0
-
-        ConversationMode.entries.forEach { mode ->
-            val recorder = recorders[mode] ?: return@forEach
-            val source = localByMode[mode] ?: return@forEach
-            val stamp = recorder.stamp()
-            SyncPlan.recordCollections.forEach { collection ->
-                val rows = source.list(collection, mode, since = 0L, limit = SEED_BATCH)
-                SyncSeed.rowsToQueue(rows, cursor).forEach { record ->
+        val seeder = SyncSeeder(
+            gateOpen = { recorders.values.any { it.enabled } },
+            fetch = { mode, collection, since, limit ->
+                localByMode[mode]?.list(collection, mode, since, limit).orEmpty()
+            },
+            enqueue = { mode, record ->
+                val recorder = recorders[mode]
+                if (recorder != null) {
+                    val stamp = if (record.updatedBy.isBlank()) recorder.stamp() else null
                     recorder.seed(
-                        if (record.updatedBy.isBlank()) {
-                            record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
-                        } else {
+                        if (stamp == null) {
                             record
+                        } else {
+                            record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
                         },
                     )
-                    queued++
                 }
-            }
+            },
+        )
+        val rows = seeder.seed(cursor)
+        if (!rows.advanced) {
+            AppLog.info(LogCategory.SYNC, "Seed skipped: the upload queue is closed")
+            return
         }
+        var queued = rows.queued
 
         tutorStore.syncRecord()?.let { record ->
             if (record.updatedAt > cursor) {
@@ -512,7 +568,8 @@ class CloudSyncService(
             }
         }
 
-        state.markSeeded(uid, startedAt)
+        // Taken after the seed, so a row written during it is behind the cursor.
+        state.markSeeded(uid, clock.now())
         if (queued > 0) {
             AppLog.info(
                 LogCategory.SYNC,
@@ -567,6 +624,7 @@ class CloudSyncService(
         if (user == null) {
             stopListeners()
             _account.value = null
+            _pendingAccount.value = null
             updateRecorderGate()
             _status.value = availability.status()
             return
@@ -575,11 +633,44 @@ class CloudSyncService(
         val changed = _account.value?.uid != account.uid
         _account.value = account
         updateRecorderGate()
+        val lastUid = state.lastUid()
+        if (lastUid.isBlank()) {
+            // The first account this device ever uses: nothing to leak, seed it.
+            state.setLastUid(account.uid)
+        }
+        if (AccountSwitch.needsConfirmation(lastUid, account.uid)) {
+            // Uploading this device's library into a different account must be the
+            // user's decision, not a side effect of signing in.
+            _pendingAccount.value = account
+            _status.value = CloudSyncStatus(
+                state = CloudSyncState.AWAITING_CONFIRMATION,
+                message = CloudSyncMessages.confirmSeedMessage(account.email, account.displayName),
+                accountEmail = account.email,
+                deviceName = _deviceName.value,
+            )
+            AppLog.info(LogCategory.SYNC, "Waiting for confirmation before seeding", account.uid)
+            return
+        }
+        _pendingAccount.value = null
         _status.value = readyStatus()
         if (changed) {
             startListeners(account.uid)
         }
         syncNow(SyncTrigger.START)
+    }
+
+    /**
+     * The user accepted that this device's chats and memory go to the account that
+     * is signed in. It is remembered per account: a later sign-in to the same one
+     * asks nothing.
+     */
+    suspend fun confirmAccountSeed() = withContext(Dispatchers.IO) {
+        val account = _pendingAccount.value ?: _account.value ?: return@withContext
+        state.setLastUid(account.uid)
+        _pendingAccount.value = null
+        _status.value = readyStatus()
+        startListeners(account.uid)
+        syncNow(SyncTrigger.MANUAL)
     }
 
     /** The queue is only open while a configured account is signed in. */

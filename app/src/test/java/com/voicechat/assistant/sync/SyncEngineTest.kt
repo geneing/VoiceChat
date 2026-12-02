@@ -24,6 +24,8 @@ class SyncEngineTest {
         var failure: SyncRemoteException? = null
         /** Per-record rejection, e.g. a document the server will never accept. */
         val rejected = mutableSetOf<SyncKey>()
+        /** The account may not write at all (permission denied, stale sign-in). */
+        var denied: SyncRemoteException? = null
         var onWrite: ((OutboxEntry) -> Unit)? = null
         private var serverClock = 1_000L
 
@@ -31,8 +33,12 @@ class SyncEngineTest {
             onWrite?.invoke(entry)
             failure?.let { throw it }
             if (entry.key in rejected) {
-                throw SyncRemoteException("this document is not accepted", retryable = false)
+                throw SyncRemoteException(
+                    "this document is not accepted",
+                    SyncRemoteFailure.DOCUMENT_REJECTED,
+                )
             }
+            denied?.let { throw it }
             writes += entry.key
             val time = ++serverClock
             documents[entry.key] = SyncRecord(
@@ -82,6 +88,17 @@ class SyncEngineTest {
         ): List<SyncRecord> = rows.values
             .filter { it.key.collection == collection && it.key.mode == mode }
             .filter { it.updatedAt > since }
+            .sortedBy { it.updatedAt }
+            .take(limit)
+
+        override suspend fun tombstonesBefore(
+            collection: SyncCollection,
+            mode: ConversationMode?,
+            cutoff: Long,
+            limit: Int,
+        ): List<SyncRecord> = rows.values
+            .filter { it.key.collection == collection && it.key.mode == mode && it.deleted }
+            .filter { it.updatedAt < cutoff }
             .sortedBy { it.updatedAt }
             .take(limit)
 
@@ -290,6 +307,70 @@ class SyncEngineTest {
         assertEquals(listOf(MESSAGE_KEY), remote.writes)
         assertEquals(1, outbox.get(CHAT_KEY)?.attempts)
         assertNotNull("the rejected entry stays visible instead of vanishing", outbox.get(CHAT_KEY))
+    }
+
+    @Test
+    fun `a permission failure aborts the batch and is surfaced`() = runTest {
+        // Skipping it like a bad document would report success while nothing
+        // uploads, and the pending count would grow with no message.
+        val remote = FakeRemote().apply {
+            denied = SyncRemoteException(
+                "write: Missing or insufficient permissions.",
+                SyncRemoteFailure.ACCOUNT_DENIED,
+                code = "PERMISSION_DENIED",
+            )
+        }
+        val outbox = SyncOutbox()
+        outbox.enqueue(outboxEntry(key = CHAT_KEY, updatedAt = 100))
+        outbox.enqueue(outboxEntry(key = MESSAGE_KEY, updatedAt = 200))
+        val report = engine(remote = remote, outbox = outbox).flush()
+
+        assertTrue(report.denied)
+        assertEquals(1, report.failed)
+        assertEquals(0, report.skipped)
+        assertEquals(0, report.written)
+        assertEquals("PERMISSION_DENIED", report.failureCode)
+        assertEquals("the rest of the queue is untouched", 2, outbox.size)
+        assertTrue(remote.writes.isEmpty())
+    }
+
+    @Test
+    fun `a watermark only advances on a server time`() = runTest {
+        // The cursor is queried by server write time; a device clock would skip
+        // records the server considers newer.
+        val remote = FakeRemote()
+        remote.documents[CHAT_KEY] = record(updatedAt = 5_000, serverTime = null)
+        val local = FakeLocal()
+        val withoutServerTime = engine(remote = remote, local = local)
+            .pull(SyncCollection.CHATS, mode)
+        assertEquals(null, withoutServerTime.nextWatermark)
+
+        remote.documents[CHAT_KEY] = record(updatedAt = 5_000, serverTime = 9_000)
+        val withServerTime = engine(remote = remote, local = local)
+            .pull(SyncCollection.CHATS, mode)
+        assertEquals(9_000L, withServerTime.nextWatermark)
+    }
+
+    @Test
+    fun `purge reaches an expired tombstone behind a page of fresh ones`() = runTest {
+        // A burst of tombstones nobody has seen yet must not hide the one whose
+        // retention window has passed.
+        val fixedNow = 100L * 24 * 60 * 60 * 1000
+        val remote = FakeRemote()
+        val local = FakeLocal()
+        local.rows[CHAT_KEY] = record(updatedAt = fixedNow - TombstonePolicy.DEFAULT_RETAIN_MS - 1, deleted = true)
+        repeat(150) { index ->
+            local.rows[SyncKey.record(SyncCollection.CHATS, mode, "fresh-$index")] =
+                record(updatedAt = fixedNow - 1_000 + index, deleted = true)
+        }
+        // No device has seen anything, so only the backstop can purge.
+        val devices = listOf(DevicePresence("device-b", registeredAt = 1, lastSeenAt = 1))
+
+        val report = engine(remote = remote, local = local, now = { fixedNow })
+            .purgeTombstones(SyncCollection.CHATS, mode, devices, limit = 100)
+
+        assertEquals(1, report.purged)
+        assertEquals(listOf(CHAT_KEY), remote.purged)
     }
 
     @Test

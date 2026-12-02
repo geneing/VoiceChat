@@ -2,19 +2,40 @@ package com.voicechat.assistant.sync
 
 import com.voicechat.assistant.tutor.ConversationMode
 
+/** What kind of failure the server gave, because the three kinds need different handling. */
+enum class SyncRemoteFailure {
+    /** The network or the server is briefly unavailable: stop the batch and retry later. */
+    TRANSIENT,
+
+    /** This one document will never be accepted (too long, invalid path): skip and count it. */
+    DOCUMENT_REJECTED,
+
+    /** This account may not write at all (permission denied, stale sign-in): abort and tell the user. */
+    ACCOUNT_DENIED,
+
+    /** The client cannot talk to the project (no Firebase app): abort, do not retry. */
+    MISCONFIGURED,
+}
+
 /**
- * A failure talking to the cloud. Phase 2 wraps Firebase exceptions into this
+ * A failure talking to the cloud. The adapter wraps Firebase exceptions into this
  * type so the engine never sees a Firestore class and the JVM tests can throw it
  * deliberately.
  *
- * [retryable] is false for a signed-out account or a rejected rule: retrying
- * those only burns battery.
+ * [failure] is what the flush acts on. Treating a permission denial like a
+ * rejected document would swallow it: the batch would be skipped, counted, and
+ * reported as a success while nothing uploads.
  */
 class SyncRemoteException(
     message: String,
-    val retryable: Boolean = true,
+    val failure: SyncRemoteFailure = SyncRemoteFailure.TRANSIENT,
+    /** The Firestore/Auth code name, when there was one, for the user-facing text. */
+    val code: String? = null,
     cause: Throwable? = null,
-) : Exception(message, cause)
+) : Exception(message, cause) {
+
+    val retryable: Boolean get() = failure == SyncRemoteFailure.TRANSIENT
+}
 
 /**
  * The server side of sync, deliberately free of Firebase types: documents are
@@ -72,6 +93,18 @@ interface SyncLocalSource {
         limit: Int,
     ): List<SyncRecord> = list(collection, mode, since = 0L, limit = limit).filter { it.deleted }
 
+    /**
+     * Tombstones older than [cutoff] (the retention backstop). They are purgeable
+     * whatever the device list says, so asking for them separately stops a page of
+     * recent, ineligible tombstones from hiding them forever.
+     */
+    suspend fun tombstonesBefore(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        cutoff: Long,
+        limit: Int,
+    ): List<SyncRecord> = tombstones(collection, mode, limit).filter { it.updatedAt < cutoff }
+
     suspend fun purge(key: SyncKey)
 }
 
@@ -83,7 +116,11 @@ data class FlushReport(
     val skipped: Int = 0,
     val failed: Int = 0,
     val stoppedEarly: Boolean = false,
+    /** True when the account itself was refused, so the caller must surface it. */
+    val denied: Boolean = false,
     val lastError: String? = null,
+    /** The server's code name, when it gave one (PERMISSION_DENIED, UNAUTHENTICATED). */
+    val failureCode: String? = null,
 )
 
 data class PullReport(
@@ -143,23 +180,40 @@ class SyncEngine(
                 throw cancelled
             } catch (error: SyncRemoteException) {
                 outbox.markFailed(entry, error.message)
-                if (error.retryable) {
-                    // The network is gone: stop hammering it, the entry stays queued.
-                    report = report.copy(
-                        failed = report.failed + 1,
-                        stoppedEarly = true,
-                        lastError = error.message,
-                    )
-                    break
-                } else {
-                    // The server will never take this document (too long, invalid
+                when (error.failure) {
+                    // The server will never take this document (invalid, unknown
                     // path, unreadable payload). Skip it and count it so it cannot
                     // block every later change behind it.
-                    report = report.copy(
-                        skipped = report.skipped + 1,
-                        lastError = error.message,
-                    )
-                    continue
+                    SyncRemoteFailure.DOCUMENT_REJECTED -> {
+                        report = report.copy(
+                            skipped = report.skipped + 1,
+                            lastError = error.message,
+                        )
+                        continue
+                    }
+                    // The network is gone: stop hammering it, the entry stays queued.
+                    SyncRemoteFailure.TRANSIENT -> {
+                        report = report.copy(
+                            failed = report.failed + 1,
+                            stoppedEarly = true,
+                            lastError = error.message,
+                        )
+                        break
+                    }
+                    // The account cannot write at all. Skipping every entry would
+                    // report success while nothing uploads, so abort and surface it.
+                    SyncRemoteFailure.ACCOUNT_DENIED,
+                    SyncRemoteFailure.MISCONFIGURED,
+                    -> {
+                        report = report.copy(
+                            failed = report.failed + 1,
+                            stoppedEarly = true,
+                            denied = true,
+                            lastError = error.message,
+                            failureCode = error.code,
+                        )
+                        break
+                    }
                 }
             }
             clock.observe(serverTime)
@@ -201,12 +255,14 @@ class SyncEngine(
         )
         for (record in records) {
             clock.observe(record.updatedAt)
-            report = report.copy(
-                nextWatermark = maxOf(
-                    report.nextWatermark ?: Long.MIN_VALUE,
-                    record.serverTime ?: record.updatedAt,
-                ),
-            )
+            // The cursor is queried by server write time, so only a server time can
+            // advance it; falling back to a device clock would skip records the
+            // server considers newer than the cursor.
+            record.serverTime?.let { serverTime ->
+                report = report.copy(
+                    nextWatermark = maxOf(report.nextWatermark ?: Long.MIN_VALUE, serverTime),
+                )
+            }
             val localRecord = local.read(record.key)
             val pending = outbox.get(record.key) != null
             val decision = MergeResolver.decide(localRecord, record, pending)
@@ -252,10 +308,20 @@ class SyncEngine(
         limit: Int = DEFAULT_BATCH,
     ): PurgeReport {
         if (devices == null) return PurgeReport(skipped = true)
-        val tombstones = local.tombstones(collection, mode, limit)
-            .filter { it.deleted && tombstonePolicy.shouldPurge(it.stamp, devices, now()) }
+        val nowMs = now()
+        // Two sources, because one page cannot cover both: tombstones past the
+        // retention window (purgeable regardless of presence) and the ones every
+        // device has seen. They are merged by key so the limit cannot starve one
+        // group behind the other.
+        val cutoff = nowMs - tombstonePolicy.retainMs
+        val candidates = (
+            local.tombstonesBefore(collection, mode, cutoff, limit) +
+                local.tombstones(collection, mode, limit)
+            )
+            .distinctBy { it.key }
+            .filter { it.deleted && tombstonePolicy.shouldPurge(it.stamp, devices, nowMs) }
         var report = PurgeReport()
-        for (tombstone in tombstones) {
+        for (tombstone in candidates) {
             try {
                 remote.purge(tombstone.key, tombstone.updatedAt)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {

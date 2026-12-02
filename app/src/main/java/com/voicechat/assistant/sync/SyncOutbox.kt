@@ -109,7 +109,9 @@ class SyncOutbox(
                     entries[entry.key] = entry
                     EnqueueResult.REPLACED
                 }
-                entry.updatedBy > existing.updatedBy -> {
+                // A newer local edit by the same device in the same millisecond is
+                // still newer: replace it instead of losing the second write.
+                entry.updatedBy >= existing.updatedBy -> {
                     entries[entry.key] = entry
                     EnqueueResult.REPLACED
                 }
