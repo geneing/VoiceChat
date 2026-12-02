@@ -730,6 +730,12 @@ class CloudSyncService(
         if (AccountSwitch.needsConfirmation(lastUid, account.uid)) {
             // Uploading this device's library into a different account must be the
             // user's decision, not a side effect of signing in.
+            //
+            // Anything still queued belongs to the previous account (a sign-out that
+            // was killed between rewinding the cursors and draining the queue leaves
+            // it behind). It must never be uploaded into this one; the rewound
+            // cursors bring those rows back if the previous account signs in again.
+            outbox.clear()
             _pendingAccount.value = account
             _status.value = CloudSyncStatus(
                 state = CloudSyncState.AWAITING_CONFIRMATION,
