@@ -30,6 +30,44 @@ class SyncMigrationSqlTest {
     fun `the migration is registered on the shared database builder`() {
         assertEquals(2, AppDatabase.MIGRATION_2_3.startVersion)
         assertEquals(3, AppDatabase.MIGRATION_2_3.endVersion)
+        assertEquals(3, AppDatabase.MIGRATION_3_4.startVersion)
+        assertEquals(4, AppDatabase.MIGRATION_3_4.endVersion)
+    }
+
+    @Test
+    fun `the outbox migration creates the table its entity expects`() {
+        val create = SyncMigrations.V3_TO_V4.first { it.contains("CREATE TABLE") }
+        val entityFields = fields(SyncOutboxEntity::class.java)
+        SyncOutboxEntity::class.java.declaredFields
+            .filterNot { it.name.contains('$') }
+            .forEach { field ->
+                assertTrue(
+                    "sync_outbox is missing ${field.name}: $create",
+                    create.contains("`${field.name}`"),
+                )
+            }
+        assertTrue("the queue key is the primary key", create.contains("PRIMARY KEY(`collection`, `mode`, `recordId`, `field`)"))
+        assertEquals(
+            1,
+            SyncMigrations.V3_TO_V4.count { it.startsWith("CREATE INDEX") },
+        )
+        assertTrue(
+            SyncMigrations.V3_TO_V4.any { it.contains("ON `sync_outbox` (`updatedAt`)") },
+        )
+        assertTrue(entityFields.containsAll(setOf("collection", "mode", "recordId", "field", "op", "payloadJson")))
+    }
+
+    @Test
+    fun `no migration statement destroys data`() {
+        (SyncMigrations.V2_TO_V3 + SyncMigrations.V3_TO_V4).forEach { statement ->
+            val upper = statement.uppercase()
+            assertTrue("unexpected destructive statement: $statement", !upper.contains("DROP "))
+            assertTrue("unexpected delete: $statement", !upper.contains("DELETE FROM"))
+            assertTrue(
+                "unexpected table rewrite of an existing table: $statement",
+                !upper.contains("CREATE TABLE") || statement.contains("sync_outbox"),
+            )
+        }
     }
 
     @Test

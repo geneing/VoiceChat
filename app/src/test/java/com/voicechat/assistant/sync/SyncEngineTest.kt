@@ -93,7 +93,7 @@ class SyncEngineTest {
         clock: SkewClock = SkewClock(deviceClock = { 1_000 }),
         now: () -> Long = { System.currentTimeMillis() },
         policy: TombstonePolicy = TombstonePolicy(),
-    ) = SyncEngine(remote, local, outbox, clock, policy, now)
+    ) = SyncEngine(remote, local, SyncOutboxGateway(outbox), clock, policy, now)
 
     @Test
     fun `flush uploads a chat before its messages`() = runTest {

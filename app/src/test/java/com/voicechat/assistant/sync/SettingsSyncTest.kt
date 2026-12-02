@@ -152,6 +152,40 @@ class SettingsSyncTest {
     }
 
     @Test
+    fun `a field wins on the server only when its stamp is newer`() {
+        // Nothing stored yet: write it.
+        assertTrue(SettingsSync.fieldWins(PreferenceValue("local", 500, DEVICE_A), null))
+        // Newer than what the server holds.
+        assertTrue(
+            SettingsSync.fieldWins(
+                PreferenceValue("local", 500, DEVICE_A),
+                PreferenceValue("remote", 400, DEVICE_B),
+            ),
+        )
+        // Older: the transaction must not write it.
+        assertFalse(
+            SettingsSync.fieldWins(
+                PreferenceValue("local", 400, DEVICE_A),
+                PreferenceValue("remote", 500, DEVICE_B),
+            ),
+        )
+        // Equal timestamps fall back to the device id, and both phones agree: the
+        // greater id wins, whoever is asking.
+        assertTrue(
+            SettingsSync.fieldWins(
+                PreferenceValue("local", 500, DEVICE_B),
+                PreferenceValue("remote", 500, DEVICE_A),
+            ),
+        )
+        assertFalse(
+            SettingsSync.fieldWins(
+                PreferenceValue("local", 500, DEVICE_A),
+                PreferenceValue("remote", 500, DEVICE_B),
+            ),
+        )
+    }
+
+    @Test
     fun `the document carries one stamp per field and a newest-field header`() {
         val settings = settings()
         val stamps = SyncedPreference.entries.associate { preference ->

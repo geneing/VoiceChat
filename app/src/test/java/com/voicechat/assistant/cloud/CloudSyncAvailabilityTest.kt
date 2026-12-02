@@ -81,6 +81,35 @@ class CloudSyncAvailabilityTest {
     }
 
     @Test
+    fun `permission denied names the missing security rules and is not retried`() {
+        val failure = CloudSyncMessages.forFirestoreCode("PERMISSION_DENIED", "Missing or insufficient permissions.")
+        assertEquals(CloudSyncMessages.RULES_NOT_PUBLISHED, failure.message)
+        assertFalse(failure.retryable)
+        assertTrue(failure.message.contains("docs/firestore.rules"))
+        assertFalse(failure.message.contains("Missing or insufficient"))
+    }
+
+    @Test
+    fun `an unauthenticated session asks for a fresh sign-in`() {
+        val failure = CloudSyncMessages.forFirestoreCode("UNAUTHENTICATED", null)
+        assertEquals(CloudSyncMessages.SIGN_IN_EXPIRED, failure.message)
+        assertFalse(failure.retryable)
+    }
+
+    @Test
+    fun `a transient firestore failure is retryable`() {
+        assertTrue(CloudSyncMessages.forFirestoreCode("UNAVAILABLE", "try later").retryable)
+        assertTrue(CloudSyncMessages.forFirestoreCode("DEADLINE_EXCEEDED", null).retryable)
+        assertTrue(CloudSyncMessages.forFirestoreCode(null, null).retryable)
+    }
+
+    @Test
+    fun `a bad request is not retried`() {
+        assertFalse(CloudSyncMessages.forFirestoreCode("INVALID_ARGUMENT", "bad field").retryable)
+        assertFalse(CloudSyncMessages.forFirestoreCode("NOT_FOUND", null).retryable)
+    }
+
+    @Test
     fun `the flags come from the build, not from a runtime probe`() {
         // This checkout has no secrets/google-services.json, so both generated
         // constants are false and nothing here touches FirebaseApp.
