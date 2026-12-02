@@ -88,6 +88,25 @@ Secrets resolution (`app/build.gradle.kts`):
 - A git hook (`.githooks/pre-commit`) rejects commits that look like they
   contain `sk-...` keys. Enable it with
   `git config core.hooksPath .githooks`.
+- Cloud sync is configured by `secrets/google-services.json` (git-ignored, like
+  the keys). At configuration time it is copied to
+  `app/src/debug/google-services.json` and the google-services plugin is applied
+  — **only when the file exists**. No Firebase identifier is put in
+  `BuildConfig`: the plugin generates `google_app_id`, `project_id` and the rest
+  as resources at build time. `BuildConfig` carries only `FIREBASE_CONFIGURED`
+  and `FIREBASE_SIGN_IN_READY` (the latter is true only when the JSON has an
+  `oauth_client` for the debug package, i.e. a SHA-1 was registered). Without the
+  file the build must still configure, assemble and test, and the app reports
+  "cloud sync is not configured".
+- Firebase BoM 35.2.0, `firebase-auth`, `firebase-firestore`,
+  `androidx.work:work-runtime-ktx`. No `firebase-analytics` (private build, no
+  telemetry) and no `-ktx` shims (BoM 35.x has none; the main artifacts are
+  Kotlin-first). BoM 35.2.0 ships Kotlin 2.4 metadata while this project
+  compiles with Kotlin 2.2.20, so `app/build.gradle.kts` sets
+  `-Xskip-metadata-version-check`; remove the flag when Kotlin is bumped.
+- The JSON is for the debug variant only (this is a private build with no
+  release signing). The release variant's `processReleaseGoogleServices` task
+  is disabled, so `assembleRelease` keeps working with no Firebase config.
 
 ## Module layout
 
@@ -108,6 +127,12 @@ app/src/main/java/com/voicechat/assistant/
   memory/                    MemoryStore (CRUD, caps), MemoryExtractor (rules),
                              MemoryRanker (lexical scoring), MemoryPrompt (blocks,
                              tool JSON), MemoryGuard (sanitize, redact)
+  cloud/                     CloudSyncAvailability: three build-time states and
+                             user-facing messages; no Firebase types
+  sync/                      cloud sync engine, pure: SyncModel (paths, keys,
+                             stamps), MergeResolver + TombstonePolicy, SkewClock,
+                             SyncOutbox, SyncEngine (SyncRemote/SyncLocalSource),
+                             SyncPayloads + SyncMapper, SettingsSync
   realtime/
     SessionConfig.kt         endpoint + config snapshot
     SessionPayloads.kt       client → server JSON builders (pure)
@@ -502,6 +527,54 @@ silently never firing.
   requires actual voice evidence; never infer it from text/ASR alone. Automatic
   personal-fact extraction is skipped for fictional tutor practice sentences.
 
+## Cloud sync (phase 1)
+
+Phase 1 is groundwork, committed on `feature/cloud_sync`; sign-in, Firestore and
+the UI are phase 2/3. The full contract — account model, document layout, merge
+rule, clock skew, tombstones, outbox, scheduling, security rules and the risks
+found in the existing code — is `docs/cloud-sync.md`. Read it before touching
+anything here. Summary:
+
+- **Backend.** Firebase Authentication with Google Sign-In and Cloud Firestore,
+  one UID per person, named devices inside the account. Modes are path segments,
+  never accounts: `users/{uid}/modes/{assistant|spanish_tutor}/…`.
+- **Availability is decided at build time, never by probing Firebase.**
+  `CloudSyncAvailability` (`cloud/`) answers `NOT_CONFIGURED` (no
+  `secrets/google-services.json`), `SIGN_IN_NOT_REGISTERED` (project exists but
+  the JSON has no `oauth_client`, so sign-in cannot complete) or `SIGNED_OUT`
+  (ready). All user-facing text comes from `CloudSyncMessages`; a raw
+  `ApiException` never reaches the UI. None of the states may crash or fail the
+  build.
+- **The engine is pure** and in `sync/`: it knows `SyncRecord`s with a JSON body,
+  not Firebase types. `SyncRemote`/`SyncLocalSource` are the seams phase 2
+  implements (Firestore and Room). `MergeResolver` is the merge rule,
+  `SyncOutbox` the coalescing queue, `SkewClock` the drift correction,
+  `TombstonePolicy` the retention rule, `SyncMapper`/`SettingsSync` the
+  row ↔ document mapping.
+- **Schema (Room v3).** `ChatEntity`, `MessageEntity` and `MemoryFactEntity` carry
+  `deleted` and `updatedBy`; `messages` gained `updatedAt`. The SQL lives in
+  `SyncMigrations.V2_TO_V3`, executed by `MIGRATION_2_3` on **both**
+  `voicechat.db` and `spanish-tutor.db`. The `@ColumnInfo(defaultValue = ...)`
+  annotations must match that SQL exactly: SQLite needs a default to add a
+  NOT NULL column and Room compares the migrated default with the entity's.
+  Never bump the version without adding the migration here.
+- **Deletes are tombstones.** A delete is a row with `deleted = 1`, never a
+  `DELETE`, and every user-facing query filters `deleted = 0`. Tombstones are
+  purged only when every device registered before the delete has synced since,
+  or after 90 days.
+- **Not synced, on purpose.** Attachments and images (device-private paths), the
+  API key and every other secret, the transport choice (a device capability),
+  debug toggles, lifetime usage totals, logs and issue reports. Chat text, memory
+  facts (both modes), the tutor learning record, preferences and prompts do sync.
+- **Phase 2 must**, before sync is enabled: turn `ChatRepository.deleteChat` and
+  `deleteMessage` into soft deletes and filter every read; stamp `updatedAt` and
+  `updatedBy` on message create/update including the final streaming update;
+  dedupe pulled memory facts by `(kind, subject)` because the table has a unique
+  index on it; persist the outbox (`sync_outbox`) and the per-field settings
+  stamps; add the Firestore/Room adapters, the pull watermarks and the WorkManager
+  scheduling. See §10 of the design document, it lists each risk with its call
+  sites.
+
 ## Device memory
 
 The assistant remembers durable facts about the user between chats: name, home,
@@ -844,8 +917,24 @@ shape (`Authorization`, thinking mode per model), the speculative warm-call
 lifecycle, the news section mapping and recency window, result-date parsing,
 memory extraction/dedupe/secret rejection, memory ranking and block caps, and the
 `SpeechGate` state machine (silence dropped, pre-roll flushed, tail silence,
-adaptive floor, disabled pass-through). UI tests are not required; verify screens
-on the emulator with `adb` screenshots.
+adaptive floor, disabled pass-through).
+
+Cloud sync adds `sync/MergeResolverTest` (newest wins, equal timestamps, device
+tie-break, clock skew, tombstone vs late edit, pending change never dropped),
+`sync/SyncOutboxTest` (coalescing, delete is terminal, flush order, newer change
+during a flush, cap), `sync/SkewClockTest`, `sync/TombstonePolicyTest` (presence
+witnesses, backstop, devices registered after the delete), `sync/SyncMapperTest`
+(row ↔ document round trips, attachments and usage counters stay local, empty
+tombstone body), `sync/SettingsSyncTest` (allowlist, no secret, per-field merge,
+unreadable value), `sync/SyncEngineTest` (parent-first flush, stop on failure,
+pull applies/supersedes tombstones, purge), `sync/SyncModelTest` (paths and key
+validation), `cloud/CloudSyncAvailabilityTest` (the three build states and the
+error-text mapping) and `data/db/SyncMigrationSqlTest` (the migration SQL matches
+the entities; no drops, no deletes, no table rewrite). The migration test is the
+substitute for an instrumentation test: `app/schemas/` is git-ignored, so the SQL
+list is the artifact under test.
+
+UI tests are not required; verify screens on the emulator with `adb` screenshots.
 
 ## Known limitations / roadmap
 
@@ -867,4 +956,13 @@ on the emulator with `adb` screenshots.
   next step, not a per-turn one.
 - Voice turns get the session block and `recall_memory`, not a per-turn memory
   block: the server transcribes them, so the app cannot extend the user item.
+- Cloud sync phase 1 only: the engine, schema and build wiring exist, but no
+  account UI, no Firestore adapter and no scheduled work yet. Attachments and
+  secrets never sync. Google Sign-In needs a SHA-1 registered in the Firebase
+  console; until then the app reports `SIGN_IN_NOT_REGISTERED` instead of failing
+  a sign-in attempt.
+- `memory_facts.kind:subject` is unique locally, so two devices can create the
+  same fact under two ids; the pull must dedupe before inserting (design §10).
+- The tutor learning record syncs as one blob, so concurrent lessons on two
+  devices lose one summary rewrite.
 - No release signing, by design.
