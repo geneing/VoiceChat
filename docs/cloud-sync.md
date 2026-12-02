@@ -118,6 +118,13 @@ Chats also carry `deleted`, which is a tombstone (see §6).
 }
 ```
 
+Values are **capped only as a guard**: the rules (and `SyncLimits`) allow a
+500 000-character message and an 800 000-character tutor record, far above a real
+answer and still inside Firestore's 1 MiB document. Truncating is never silent:
+the recorder logs the record id when a cap fires, and a tutor record over its cap
+is not queued at all — a cut JSON could not be parsed on any device, and a cut
+message would look like a different version under the same `updatedAt`.
+
 `attachmentsJson` is not a field: a photo lives in one phone's private storage.
 When a remote message is imported, the local row keeps the attachments it already
 had, so a device never loses its own pictures because another device edited the
@@ -288,6 +295,16 @@ a screen.
   was registered before the delete has synced since, or after **90 days**. The
   deleting device does not witness its own tombstone; a device registered after
   the delete does not need to see it.
+- **The witness rule mixes two clocks, on purpose.** Each device's `lastSeenAt`
+  and `registeredAt` are **server** timestamps, but a tombstone's own time is the
+  deleting device's wall clock, because no local row carries a server write time
+  (there is deliberately no column for it). The rule therefore compares a client
+  clock against server-stamped last-seen times: a deleting device whose clock runs
+  ahead can purge a tombstone a device has not seen yet. The 90-day backstop is the
+  real bound, and a device that comes back later re-uploads only what it still
+  holds *and* the merge prefers (it does not resurrect a record the server already
+  deleted). If a server write time ever becomes available on the local row, the
+  comparison already uses it (`serverTime ?: updatedAt`); today it does not.
 
 ---
 
@@ -323,14 +340,19 @@ under one mutex; the engine talks to it through `OutboxGateway`. The rules:
 - **Sign-out clears the queue**: it belongs to the account, and uploading one
   person's changes into another account would be a data leak. Local rows stay.
 - **Seeding.** With the queue closed while signed out, a queue entry alone cannot
-  describe the library. `SyncSeeder` closes the gap: it pages **forward** from the
-  account's seed cursor (`seededUid`/`seededUntil` in `cloud_sync_state`) with
-  `updatedAfter(since, limit)`, moving `since` to the last row of each page and
-  stopping on a short page, so a library larger than one batch is uploaded
-  completely. Settings the account has never seen are queued too. The cursor is
-  kept across sign-out, so a sign-in/sign-out cycle does not re-upload everything.
-  If the queue gate is closed (a worker that wins the race against the auth
-  listener) the seed queues nothing and the cursor is **not** moved.
+  describe the library. `SyncSeeder` closes the gap: it pages **forward** with a
+  `(updatedAt, id)` keyset from the account's cursor (`seededCursors` in
+  `cloud_sync_state`, one per uid), so a library larger than one batch is walked
+  completely and a run of rows that share one millisecond (a deleted 600-message
+  chat) is not cut in half. Settings the account has never seen are queued too.
+  The cursor is kept per account across sign-out, so switching back resumes instead
+  of re-uploading everything.
+  - If the queue gate is closed (a worker that wins the race against the auth
+    listener) the seed queues nothing and the cursor is **not** moved.
+  - If the outbox is full (5 000 entries) the walk **stops** and the cursor moves
+    only to the last row the queue accepted, so the next cycle resumes exactly
+    there. A library over the cap therefore finishes across cycles; it is not
+    "completely uploaded" in one run.
 - **A different account asks first.** The seed is per account, so a different
   Google account on the same device would receive this device's chats and memory.
   That is right for a backup but never silent: when the UID differs from the last

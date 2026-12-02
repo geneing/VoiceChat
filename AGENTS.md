@@ -565,14 +565,17 @@ feature existed: no Firestore traffic, no required setup, no crash.
   upload (each write is a transaction that re-applies the merge), then witnessed
   tombstones. Firestore listeners reuse `SyncEngine.apply`, so a live change
   behaves exactly like a catch-up pull.
-- **The seed** (`SyncSeeder` + `seededUid`/`seededUntil` in `cloud_sync_state`)
-  uploads everything the device already had on the first sign-in, and whatever was
-  written while signed out on a later one. It pages forward from the cursor
-  (`updatedAfter(since, limit)`, `since` moving to the last row of each page) so a
-  library larger than a batch is complete, and it does **not** advance the cursor
-  when the queue gate is closed — a worker that beats the auth listener must not
-  mark the library seeded. The recorders only queue while a configured account is
-  signed in, which is what keeps a signed-out install identical to the old app.
+- **The seed** (`SyncSeeder` + `seededCursors` in `cloud_sync_state`, one per
+  uid) uploads everything the device already had on the first sign-in, and
+  whatever was written while signed out on a later one. It pages forward with a
+  `(updatedAt, id)` keyset, so a library larger than a batch is walked completely
+  and a run of rows sharing one millisecond is not cut in half. It does **not**
+  advance the cursor when the queue gate is closed (a worker that beats the auth
+  listener), and a **full outbox stops the walk** with the cursor on the last
+  accepted row, so the next cycle resumes there — a library over the 5 000-entry
+  cap finishes across cycles, not in one run. The recorders only queue while a
+  configured account is signed in, which is what keeps a signed-out install
+  identical to the old app.
 - **A different account asks first** (`AccountSwitch`, `lastUid` in
   `cloud_sync_state`): the seed is per account, so signing into another Google
   account would upload this device's chats and memory into it. Settings shows
@@ -593,15 +596,19 @@ feature existed: no Firestore traffic, no required setup, no crash.
   `FlushReport.skipped` (its attempt count is kept, it never blocks the queue),
   and `ACCOUNT_DENIED` (permission denied, stale token) aborts the batch and
   surfaces its message — skipping it would report success while nothing uploads.
-  `SyncLimits` caps every uploaded string to what the rules accept, so an
-  over-long message is not a rejected document at all.
+  `SyncLimits` caps every uploaded string to what the rules accept (message
+  500 000, tutor record 800 000, far above any real value), so an over-long value
+  is not a rejected document at all. The cap is a guard, never silent behaviour:
+  the recorder logs the record id when one fires, and a tutor record over its cap
+  is refused rather than truncated into unparseable JSON.
 - **Tombstone purge is fail-closed.** It runs only when the account's device list
   was actually read (`devices == null` aborts it, where an empty list is a
   single-device account). It merges two sources — tombstones past the retention
   window (a SQL query) and the ones every device has seen — so a page of fresh,
-  ineligible tombstones cannot starve an expired one. Device `lastSeenAt` values
-  are server timestamps and the witness rule compares them with the tombstone's
-  server write time; the 90-day backstop stays on the local clock.
+  ineligible tombstones cannot starve an expired one. Each device's `lastSeenAt`
+  is a server timestamp; the tombstone's own time is the deleting device's clock
+  (no local row stores a server write time), so the witness comparison can be
+  skewed and the 90-day backstop is what actually bounds retention.
 - **Schema (Room v4).** v3 added `deleted`/`updatedBy` and `messages.updatedAt`
   (`MIGRATION_2_3`); v4 added `sync_outbox` (`MIGRATION_3_4`). Both databases run
   the same migrations. The `@ColumnInfo(defaultValue = ...)` annotations must
@@ -999,7 +1006,11 @@ adapter writes satisfy what `docs/firestore.rules` requires — profile fields, 
 bounded metadata-only tombstone, a delete rule for tombstones, caps that match
 `SyncLimits`) and `cloud/SyncCoordinatorPolicyTest` (the account-switch rule, the
 signed-out recorder gate, the worker's auth fallback, the per-cycle report, memory
-eviction) and `cloud/SyncSeederTest` (paging, the closed-gate race, the cursor).
+eviction), `cloud/SyncSeederTest` (keyset paging including a 600-row millisecond,
+the closed-gate race, and a full queue stopping the walk with the next run
+resuming exactly there) and `cloud/FirestoreFailureMappingTest` (which Firestore
+codes are account failures, rejected documents and transient — the default must
+stay transient so an unknown code is retried instead of burned).
 
 The rules themselves are executed, not grepped, by
 `tools/firestore-rules-test/run.ps1`: it starts the Firestore emulator with
