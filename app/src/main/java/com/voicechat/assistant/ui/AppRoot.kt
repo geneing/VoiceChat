@@ -94,6 +94,12 @@ fun AppRoot(viewModel: AppViewModel = viewModel()) {
     // out: the screen (and with it the radio) stays awake until voice mode ends.
     KeepScreenOn(enabled = session.liveEnabled || session.reconnecting)
 
+    // Coming back to the foreground is one of the sync triggers. The service
+    // throttles it, so an app switched on and off does not sync every time.
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_START) {
+        viewModel.onForeground()
+    }
+
     LaunchedEffect(viewModel) {
         viewModel.uiEvents.collect { message ->
             snackbarHostState.showSnackbar(message)

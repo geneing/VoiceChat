@@ -111,6 +111,9 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
+            CloudSyncSection(viewModel)
+        }
+        item {
             SettingsSection("Phone tools", "Enable these while parked to call or prepare WhatsApp drafts by name.") {
                 TextButton(
                     onClick = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) },

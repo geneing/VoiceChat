@@ -231,6 +231,7 @@ class AppViewModel(application: Application) :
                 if (switched) "Network switched" else "Network available",
                 "${active} (${connectivity?.getLinkProperties(active)?.interfaceName ?: "?"})",
             )
+            container.cloudSync.onNetworkAvailable()
             if (switched) {
                 scope.launch {
                     // Give the new interface a moment to validate before redialling.
@@ -691,6 +692,56 @@ class AppViewModel(application: Application) :
             container.settings.resetUsage()
             _uiEvents.tryEmit("Usage counters cleared.")
         }
+    }
+
+    // ---- Cloud sync --------------------------------------------------------
+
+    val cloudStatus = container.cloudSync.status
+    val cloudAccount = container.cloudSync.account
+    val cloudDeviceName = container.cloudSync.deviceName
+    val cloudLastSyncAt = container.cloudSync.lastSyncAt
+    val cloudPending = container.cloudSync.pending
+    val cloudBusy = container.cloudSync.busy
+
+    private val _cloudMessage = MutableStateFlow<String?>(null)
+    val cloudMessage = _cloudMessage.asStateFlow()
+
+    fun signIn(activity: android.app.Activity) {
+        if (container.cloudSync.busy.value) return
+        scope.launch {
+            _cloudMessage.value = container.cloudSync.signIn(activity)
+        }
+    }
+
+    fun signOutCloud() {
+        scope.launch {
+            container.cloudSync.signOut()
+            _cloudMessage.value = null
+            _uiEvents.tryEmit("Signed out. Local data is untouched.")
+        }
+    }
+
+    fun renameCloudDevice(name: String) {
+        scope.launch { container.cloudSync.renameDevice(name) }
+    }
+
+    fun syncNow() {
+        scope.launch {
+            when (val result = container.cloudSync.syncNow(com.voicechat.assistant.cloud.SyncTrigger.MANUAL)) {
+                is com.voicechat.assistant.cloud.SyncRunResult.Failure ->
+                    _cloudMessage.value = result.message
+                com.voicechat.assistant.cloud.SyncRunResult.NotConfigured ->
+                    _cloudMessage.value = com.voicechat.assistant.cloud.CloudSyncMessages.NOT_CONFIGURED
+                com.voicechat.assistant.cloud.SyncRunResult.SignedOut ->
+                    _cloudMessage.value = "Sign in first."
+                else -> _cloudMessage.value = null
+            }
+        }
+    }
+
+    /** Called when the screen comes back to the foreground; throttled by the service. */
+    fun onForeground() {
+        container.cloudSync.onForeground()
     }
 
     // ---- Memory ------------------------------------------------------------
