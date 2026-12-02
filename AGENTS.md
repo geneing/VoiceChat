@@ -581,6 +581,13 @@ feature existed: no Firestore traffic, no required setup, no crash.
   5 000-entry cap finishes across cycles, not in one run. The recorders only queue
   while a configured account is signed in, which is what keeps a signed-out
   install identical to the old app.
+- **Sign-out is a system**: it waits for a running cycle, cancels the workers,
+  closes the recorder gate, drains the queue and rewinds each seed cursor to just
+  in front of the earliest discarded row (rows already uploaded keep their
+  progress), forgets the pull watermarks and last-sync time, and keeps the device
+  id/name, the settings stamps and the per-account cursors. A seed that hits a
+  closed gate stops without recording progress, and the Sign out button is disabled
+  while a cycle runs.
 - **A different account asks first** (`AccountSwitch`, `lastUid` in
   `cloud_sync_state`): the seed is per account, so signing into another Google
   account would upload this device's chats and memory into it. Settings shows

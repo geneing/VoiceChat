@@ -83,7 +83,7 @@ class CloudStateCodecTest {
             .with(ConversationMode.SPANISH_TUTOR, SyncCollection.MEMORY, SeedCursor(5, "fact-1"))
         val cursors = mapOf(
             "uid-1" to first,
-            "uid-2" to SeedCursors.allAt(SeedCursor(5, "chat-1")),
+            "uid-2" to SeedCursors.EMPTY.with(ConversationMode.ASSISTANT, SyncCollection.CHATS, SeedCursor(5, "chat-1")),
         )
         val restored = CloudStateCodec.decodeSeedCursors(CloudStateCodec.encodeSeedCursors(cursors))
         assertEquals(cursors, restored)

@@ -24,6 +24,14 @@ data class SeedCursor(
         record.updatedAt > updatedAt ||
             (record.updatedAt == updatedAt && record.key.recordId > recordId)
 
+    /**
+     * True when this cursor is at or past [record], i.e. the row would be skipped.
+     * A sign-out rewinds every cursor that covers a row it is about to discard.
+     */
+    fun covers(recordUpdatedAt: Long, recordId: String): Boolean =
+        recordUpdatedAt < updatedAt ||
+            (recordUpdatedAt == updatedAt && recordId <= this.recordId)
+
     companion object {
         val START = SeedCursor()
     }
@@ -84,14 +92,27 @@ data class SeedCursors(
  * A **full outbox stops the walk**. Only the collection being walked records the
  * last row the queue accepted; the next cycle resumes exactly there, and the
  * collections that were not reached keep their old cursors.
+ *
+ * A **closed gate stops the walk without advancing anything**: the user signed out
+ * mid-seed, so the rows were not queued and the library must not look sealed.
  */
 class SyncSeeder(
     private val batchSize: Int = DEFAULT_BATCH,
     private val gateOpen: () -> Boolean,
     private val page: suspend (ConversationMode, SyncCollection, SeedCursor, Int) -> List<SyncRecord>,
-    /** Returns false when the queue refused the row (it is full). */
-    private val enqueue: suspend (ConversationMode, SyncRecord) -> Boolean,
+    private val enqueue: suspend (ConversationMode, SyncRecord) -> SeedEnqueue,
 ) {
+
+    /** What the queue did with one seeded row. */
+    enum class SeedEnqueue {
+        QUEUED,
+
+        /** The account went away (sign-out, auth change): stop, advance nothing. */
+        GATE_CLOSED,
+
+        /** The outbox is full: stop, keep the position at the last accepted row. */
+        QUEUE_FULL,
+    }
 
     data class Result(
         val queued: Int = 0,
@@ -100,6 +121,8 @@ class SyncSeeder(
         val advanced: Boolean = false,
         /** True when the outbox filled up and the walk stopped before the end. */
         val stoppedByFullQueue: Boolean = false,
+        /** True when the account went away mid-walk. */
+        val stoppedByGate: Boolean = false,
     )
 
     suspend fun seed(cursors: SeedCursors): Result {
@@ -120,13 +143,25 @@ class SyncSeeder(
                     if (page.isEmpty()) break
                     for (record in page) {
                         if (!current.isBefore(record)) continue
-                        if (!enqueue(mode, record)) {
-                            // The queue is full: remember how far this collection got
-                            // (the last row it accepted) and leave the others where
-                            // they were.
-                            positions = positions.with(mode, collection, current)
-                            stopped = true
-                            break@walk
+                        when (enqueue(mode, record)) {
+                            SeedEnqueue.QUEUED -> Unit
+                            SeedEnqueue.GATE_CLOSED -> {
+                                // Nothing was queued for the rest of the library: do not
+                                // record any progress, the next sign-in starts over.
+                                return Result(
+                                    queued = queued,
+                                    cursors = cursors,
+                                    advanced = false,
+                                    stoppedByGate = true,
+                                )
+                            }
+                            SeedEnqueue.QUEUE_FULL -> {
+                                // Remember how far this collection got (the last row it
+                                // accepted) and leave the others where they were.
+                                positions = positions.with(mode, collection, current)
+                                stopped = true
+                                break@walk
+                            }
                         }
                         queued++
                         current = SeedCursor(record.updatedAt, record.key.recordId)

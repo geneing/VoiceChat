@@ -70,6 +70,17 @@ class OutboxStore(private val dao: SyncOutboxDao) : OutboxGateway {
         mutex.withLock { dao.replaceAll(emptyList()) }
     }
 
+    /**
+     * Removes and returns everything queued, atomically. Sign-out uses it so the
+     * rows it is about to discard are exactly the rows it can rewind the seed
+     * cursors past.
+     */
+    suspend fun drain(): List<OutboxEntry> = mutex.withLock {
+        val pending = load().snapshot()
+        dao.replaceAll(emptyList())
+        pending
+    }
+
     private suspend fun <T> withQueueRead(block: (SyncOutbox) -> T): T = mutex.withLock {
         block(load())
     }

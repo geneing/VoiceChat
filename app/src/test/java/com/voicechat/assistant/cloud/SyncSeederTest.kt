@@ -58,7 +58,8 @@ class SyncSeederTest {
         store: Store,
         gate: Boolean = true,
         batch: Int = 3,
-        enqueue: suspend (ConversationMode, SyncRecord) -> Boolean = { _, _ -> true },
+        enqueue: suspend (ConversationMode, SyncRecord) -> SyncSeeder.SeedEnqueue =
+            { _, _ -> SyncSeeder.SeedEnqueue.QUEUED },
     ) = SyncSeeder(
         batchSize = batch,
         gateOpen = { gate },
@@ -78,7 +79,7 @@ class SyncSeederTest {
         )
         val store = Store(rows)
         val queued = mutableListOf<SyncRecord>()
-        val result = seeder(store, batch = 10) { _, record -> queued += record; true }
+        val result = seeder(store, batch = 10) { _, record -> queued += record; SyncSeeder.SeedEnqueue.QUEUED }
             .seed(SeedCursors.EMPTY)
 
         assertEquals(
@@ -103,7 +104,7 @@ class SyncSeederTest {
         )
         val store = Store(rows)
         val queued = mutableListOf<SyncRecord>()
-        val result = seeder(store, batch = 10) { _, record -> queued += record; true }
+        val result = seeder(store, batch = 10) { _, record -> queued += record; SyncSeeder.SeedEnqueue.QUEUED }
             .seed(SeedCursors.EMPTY)
 
         assertEquals(
@@ -119,7 +120,7 @@ class SyncSeederTest {
         val rows = (1..7).map { record(SyncCollection.CHATS, "chat-$it", it.toLong()) }
         val store = Store(rows)
         val queued = mutableListOf<SyncRecord>()
-        val result = seeder(store, batch = 3) { _, record -> queued += record; true }
+        val result = seeder(store, batch = 3) { _, record -> queued += record; SyncSeeder.SeedEnqueue.QUEUED }
             .seed(SeedCursors.EMPTY)
 
         assertEquals("all seven rows must be seeded, not just the first page", 7, queued.size)
@@ -135,7 +136,7 @@ class SyncSeederTest {
         val rows = (1..600).map { record(SyncCollection.MESSAGES, "msg-%03d".format(it), 5_000) }
         val store = Store(rows)
         val queued = mutableListOf<SyncRecord>()
-        val result = seeder(store, batch = 100) { _, record -> queued += record; true }
+        val result = seeder(store, batch = 100) { _, record -> queued += record; SyncSeeder.SeedEnqueue.QUEUED }
             .seed(SeedCursors.EMPTY)
 
         assertEquals(600, result.queued)
@@ -151,7 +152,7 @@ class SyncSeederTest {
     fun `a closed gate queues nothing and does not advance the cursor`() = runTest {
         val store = Store(listOf(record(SyncCollection.CHATS, "chat-1", 1)))
         val queued = mutableListOf<SyncRecord>()
-        val result = seeder(store, gate = false) { _, record -> queued += record; true }
+        val result = seeder(store, gate = false) { _, record -> queued += record; SyncSeeder.SeedEnqueue.QUEUED }
             .seed(SeedCursors.EMPTY)
 
         assertTrue(queued.isEmpty())
@@ -171,7 +172,7 @@ class SyncSeederTest {
             SyncCollection.CHATS,
             SeedCursor(updatedAt = 2, recordId = "chat-2"),
         )
-        val result = seeder(store, batch = 10) { _, record -> queued += record; true }.seed(start)
+        val result = seeder(store, batch = 10) { _, record -> queued += record; SyncSeeder.SeedEnqueue.QUEUED }.seed(start)
 
         assertTrue(result.advanced)
         assertEquals("only the rows behind the cursor", 2, queued.size)
@@ -183,6 +184,25 @@ class SyncSeederTest {
     }
 
     @Test
+    fun `a sign-out during the walk stops it and advances nothing`() = runTest {
+        // The gate closes mid-seed (Sign out, or an auth change): the rows were not
+        // queued, so the library must not look sealed. The old code treated it as
+        // "accepted", walked on and marked every collection at its end.
+        val rows = (1..6).map { record(SyncCollection.CHATS, "chat-$it", it.toLong()) }
+        val store = Store(rows)
+        var accepted = 0
+        val result = seeder(store, batch = 3) { _, _ ->
+            accepted++
+            if (accepted > 2) SyncSeeder.SeedEnqueue.GATE_CLOSED else SyncSeeder.SeedEnqueue.QUEUED
+        }.seed(SeedCursors.EMPTY)
+
+        assertEquals("two rows were queued before the gate closed", 2, result.queued)
+        assertTrue(result.stoppedByGate)
+        assertFalse("nothing may be marked as seeded", result.advanced)
+        assertEquals("the cursors are unchanged", SeedCursors.EMPTY, result.cursors)
+    }
+
+    @Test
     fun `a full queue stops the walk and the next run resumes exactly there`() = runTest {
         // The full outbox must not let a cursor jump past rows that were never
         // queued: that is how a library over the cap never finishes backing up.
@@ -191,12 +211,12 @@ class SyncSeederTest {
         val store = Store(rows)
         val queued = mutableListOf<String>()
         var capacity = 4
-        val enqueue: suspend (ConversationMode, SyncRecord) -> Boolean = { _, record ->
+        val enqueue: suspend (ConversationMode, SyncRecord) -> SyncSeeder.SeedEnqueue = { _, record ->
             if (queued.size >= capacity) {
-                false
+                SyncSeeder.SeedEnqueue.QUEUE_FULL
             } else {
                 queued += record.key.recordId
-                true
+                SyncSeeder.SeedEnqueue.QUEUED
             }
         }
 

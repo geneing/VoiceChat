@@ -274,21 +274,44 @@ class CloudSyncService(
         }
     }
 
+    /**
+     * Sign-out as a whole, not one field at a time:
+     *
+     * - the running cycle is awaited, so nothing writes state underneath it;
+     * - the workers are cancelled and the recorder gate closes first, so no new
+     *   change is queued while the queue is being discarded;
+     * - the queue is **drained** (not just cleared) and the seed cursors are
+     *   rewound past exactly the rows it held, because a first seed is flushed 200
+     *   per cycle: clearing the tail while the cursors sat past it would lose those
+     *   rows for good;
+     * - the account's server state (watermarks, last sync) is forgotten, while
+     *   everything that describes this device (id, name, per-field settings stamps)
+     *   is kept.
+     *
+     * Signing in again re-walks only the unflushed tail and re-pulls the account
+     * (the watermarks are gone), which is idempotent.
+     */
     suspend fun signOut() = withContext(Dispatchers.IO) {
-        runCatching { authOrNull()?.signOut() }
-        stopListeners()
-        _account.value = null
-        _pendingAccount.value = null
-        updateRecorderGate()
-        _status.value = availability.status()
-        // The queue belongs to the account: never upload one person's changes into
-        // another's, and never leave a stale change to be attributed later. The
-        // rows and the seed cursor stay, so a later sign-in can seed what remains.
-        outbox.clear()
-        state.clearCursors()
-        _lastSyncAt.value = 0L
-        SyncWorker.cancel(context)
-        AppLog.info(LogCategory.SYNC, "Signed out of cloud sync")
+        cycleMutex.withLock {
+            val uid = _account.value?.uid
+            SyncWorker.cancel(context)
+            // Close the gate before draining so a late repository write cannot slip
+            // into the queue after it is emptied.
+            _account.value = null
+            _pendingAccount.value = null
+            updateRecorderGate()
+            runCatching { authOrNull()?.signOut() }
+            stopListeners()
+            _status.value = availability.status()
+            val discarded = outbox.drain() + outbox.drain()
+            if (uid != null) state.applySignOut(uid, discarded)
+            _lastSyncAt.value = 0L
+            AppLog.info(
+                LogCategory.SYNC,
+                "Signed out of cloud sync",
+                "discarded=${discarded.size}",
+            )
+        }
     }
 
     suspend fun renameDevice(name: String) = withContext(Dispatchers.IO) {
@@ -516,14 +539,14 @@ class CloudSyncService(
                 localByMode[mode]?.page(collection, mode, at, limit).orEmpty()
             },
             enqueue = { mode, record ->
-                val recorder = recorders[mode] ?: return@SyncSeeder false
+                val recorder = recorders[mode] ?: return@SyncSeeder SyncSeeder.SeedEnqueue.GATE_CLOSED
                 val stamped = if (record.updatedBy.isBlank()) {
                     val stamp = recorder.stamp()
                     record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
                 } else {
                     record
                 }
-                recorder.seed(stamped) != com.voicechat.assistant.sync.EnqueueResult.REJECTED_FULL
+                recorder.seed(stamped)
             },
         )
         val rows = seeder.seed(cursors)
@@ -555,13 +578,24 @@ class CloudSyncService(
                         } else {
                             record
                         }
-                        recorder.seed(seeded)
-                        positions = positions.with(
-                            ConversationMode.SPANISH_TUTOR,
-                            SyncCollection.TUTOR_PROGRESS,
-                            SeedCursor(record.updatedAt, record.key.recordId),
-                        )
-                        queued++
+                        when (recorder.seed(seeded)) {
+                            SyncSeeder.SeedEnqueue.QUEUED -> {
+                                positions = positions.with(
+                                    ConversationMode.SPANISH_TUTOR,
+                                    SyncCollection.TUTOR_PROGRESS,
+                                    SeedCursor(record.updatedAt, record.key.recordId),
+                                )
+                                queued++
+                            }
+                            SyncSeeder.SeedEnqueue.QUEUE_FULL -> AppLog.warn(
+                                LogCategory.SYNC,
+                                "Seed stopped: the outbox is full (tutor record not queued)",
+                            )
+                            SyncSeeder.SeedEnqueue.GATE_CLOSED -> {
+                                AppLog.info(LogCategory.SYNC, "Seed abandoned: signed out")
+                                return
+                            }
+                        }
                     }
                 }
             }
@@ -577,16 +611,35 @@ class CloudSyncService(
                     accountFields = accountFields,
                     cursor = settingsCursor.updatedAt,
                 )
-                if (toQueue.isNotEmpty()) {
-                    toQueue.forEach { (wire, value) ->
-                        recorder.seedSetting(wire, value, stamp)
-                        queued++
+                var queuedFields = 0
+                var settingsFull = false
+                for ((wire, value) in toQueue) {
+                    when (recorder.seedSetting(wire, value, stamp)) {
+                        SyncSeeder.SeedEnqueue.QUEUED -> queuedFields++
+                        SyncSeeder.SeedEnqueue.QUEUE_FULL -> {
+                            settingsFull = true
+                            break
+                        }
+                        SyncSeeder.SeedEnqueue.GATE_CLOSED -> {
+                            AppLog.info(LogCategory.SYNC, "Seed abandoned: signed out")
+                            return
+                        }
                     }
+                }
+                if (queuedFields > 0) {
+                    // The position is the stamp those fields were written with, so
+                    // they are not queued again next cycle. A field the account still
+                    // lacks is re-queued by SyncSeed.settingsToQueue until the server
+                    // has it — harmless, and it keeps the values in step.
                     positions = positions.with(
                         null,
                         SyncCollection.SETTINGS,
                         SeedCursor(stamp.updatedAt, ""),
                     )
+                    queued += queuedFields
+                }
+                if (settingsFull) {
+                    AppLog.warn(LogCategory.SYNC, "Seed stopped: the outbox is full (settings)")
                 }
             }
         }
@@ -677,6 +730,9 @@ class CloudSyncService(
         }
         _pendingAccount.value = null
         _status.value = readyStatus()
+        // Sign-out cancels the periodic worker, so a later sign-in in the same
+        // process has to put it back; `start()` only runs once per process.
+        SyncWorker.schedulePeriodic(context)
         if (changed) {
             startListeners(account.uid)
         }

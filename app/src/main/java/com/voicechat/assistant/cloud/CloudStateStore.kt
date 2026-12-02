@@ -55,10 +55,6 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         val settingsStampsKey = stringPreferencesKey("settings_stamps")
         val lastSyncKey = stringPreferencesKey("last_sync_at")
         val seededCursorsKey = stringPreferencesKey("seeded_cursors")
-
-        /** Retired single-position cursor; read once to seed the per-collection ones. */
-        val legacySeededUidKey = stringPreferencesKey("seeded_uid")
-        val legacySeededUntilKey = stringPreferencesKey("seeded_until")
         val lastUidKey = stringPreferencesKey("last_uid")
     }
 
@@ -126,21 +122,16 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
      * collection. Per account, so switching back to a previous account resumes
      * instead of re-uploading the whole library.
      *
-     * A build that stored the retired single position (`seeded_uid`/
-     * `seeded_until`) is migrated on read: its value described the whole library,
-     * so every collection starts from it instead of walking from zero again.
+     * A cursor written by the retired single-cursor build is deliberately **not**
+     * migrated: that value described one shared position (the newest assistant
+     * chat), so applying it to messages, memory and the tutor database would start
+     * them at the top of their libraries and their older rows would never be
+     * visited. One extra idempotent walk is the cheaper mistake, so a device with
+     * only the old value starts at [SeedCursors.EMPTY].
      */
-    suspend fun seedCursors(uid: String): SeedCursors {
-        val prefs = data.data.first()
-        CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey])[uid]?.let { return it }
-        val legacyUid = prefs[legacySeededUidKey].orEmpty()
-        val legacyUntil = prefs[legacySeededUntilKey]?.toLongOrNull() ?: 0L
-        return if (legacyUid == uid && legacyUntil > 0L) {
-            SeedCursors.allAt(SeedCursor(legacyUntil, ""))
-        } else {
-            SeedCursors.EMPTY
-        }
-    }
+    suspend fun seedCursors(uid: String): SeedCursors =
+        CloudStateCodec.decodeSeedCursors(data.data.first()[seededCursorsKey])[uid]
+            ?: SeedCursors.EMPTY
 
     /** The last account this device used, so a different one can be confirmed first. */
     suspend fun lastUid(): String = data.data.first()[lastUidKey].orEmpty()
@@ -154,20 +145,27 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
             val all = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]).toMutableMap()
             all[uid] = cursors
             prefs[seededCursorsKey] = CloudStateCodec.encodeSeedCursors(all)
-            // The retired pair is superseded once the per-collection cursors exist.
-            prefs.remove(legacySeededUidKey)
-            prefs.remove(legacySeededUntilKey)
         }
     }
 
-    /** Sign-out keeps the device identity (the name and the id are the device's) but forgets cursors. */
-    suspend fun clearCursors() {
+    /**
+     * Sign-out keeps everything that describes **this device** (its id, its name,
+     * its per-field settings stamps) and forgets what describes the **account's
+     * server state** (the pull watermarks and the last sync time).
+     *
+     * The seed cursors are rewound in front of every row whose queue entry is about
+     * to be discarded: they track what was handed to the queue, not what was
+     * uploaded, so keeping them past a discarded tail loses those rows for good.
+     * See [SignOut].
+     */
+    suspend fun applySignOut(uid: String, discarded: List<com.voicechat.assistant.sync.OutboxEntry>) {
         data.edit { prefs ->
             prefs.remove(watermarksKey)
-            prefs.remove(settingsStampsKey)
             prefs.remove(lastSyncKey)
-            // The seed cursor stays: the same account must not re-upload the whole
-            // library after a sign-out/sign-in cycle.
+            val all = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]).toMutableMap()
+            val current = all[uid] ?: SeedCursors.EMPTY
+            all[uid] = SignOut.rewoundCursors(current, discarded)
+            prefs[seededCursorsKey] = CloudStateCodec.encodeSeedCursors(all)
         }
     }
 }

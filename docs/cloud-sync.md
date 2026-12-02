@@ -360,6 +360,20 @@ under one mutex; the engine talks to it through `OutboxGateway`. The rules:
     only to the last row the queue accepted, so the next cycle resumes exactly
     there. A library over the cap therefore finishes across cycles; it is not
     "completely uploaded" in one run.
+- **Sign-out discards the queue and rewinds only what it discarded.** The queue
+  belongs to the account, so sign-out drains it (never upload one person's changes
+  into another account). But a cursor records what was *handed to the queue*, not
+  what was uploaded: a first seed is flushed 200 rows per cycle, so a sign-out in
+  that window would otherwise drop the tail while every cursor sat past it. The
+  cursors are therefore rewound to just in front of the earliest discarded row of
+  each collection; rows that were already uploaded keep their progress, and the
+  next sign-in re-walks only the tail (idempotent). The pull watermarks and the
+  last-sync time are forgotten; the device id/name, the per-field settings stamps
+  and the per-account seed cursors are kept. No cycle runs concurrently with it.
+- **A closed gate stops the seed without advancing.** If the account goes away
+  mid-walk (Sign out, an auth change), the recorder reports "gate closed" and the
+  walk returns with no progress recorded; rows it queued before that are handled by
+  the sign-out rewind. The Sign out button is disabled while a cycle is running.
 - **A different account asks first.** The seed is per account, so a different
   Google account on the same device would receive this device's chats and memory.
   That is right for a backup but never silent: when the UID differs from the last

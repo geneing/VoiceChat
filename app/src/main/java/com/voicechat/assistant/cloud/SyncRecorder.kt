@@ -149,12 +149,13 @@ class SyncRecorder(
      * used by the seed. It also records the stamp so a later pull compares against
      * this version instead of an older one.
      */
-    suspend fun seedSetting(wire: String, value: String, stamp: VersionStamp): EnqueueResult {
+    suspend fun seedSetting(wire: String, value: String, stamp: VersionStamp): SyncSeeder.SeedEnqueue {
+        if (!enabled) return SyncSeeder.SeedEnqueue.GATE_CLOSED
         val preference = PreferenceValue(value, stamp.updatedAt, stamp.updatedBy)
         val stamps = state.snapshot().settingsStamps.toMutableMap()
         stamps[wire] = preference
         state.setSettingsStamps(stamps)
-        return enqueueSettingsField(wire, preference, force = true)
+        return enqueueSettingsField(wire, preference, force = true).toSeedEnqueue()
     }
 
     /**
@@ -162,11 +163,18 @@ class SyncRecorder(
      * whether the queue accepted it: a full outbox must stop the walk instead of
      * letting the cursor jump past rows that were never queued.
      */
-    suspend fun seed(record: SyncRecord): EnqueueResult {
-        if (!enabled) return EnqueueResult.IGNORED_STALE
+    suspend fun seed(record: SyncRecord): SyncSeeder.SeedEnqueue {
+        // A closed gate is not "stale": the seed must stop and advance nothing, or
+        // the library looks sealed while the rows were never queued.
+        if (!enabled) return SyncSeeder.SeedEnqueue.GATE_CLOSED
         // A seeded row goes through the same cap reporting as a live write.
         reportSeedCaps(record)
-        return enqueue(record, force = true)
+        return enqueue(record, force = true).toSeedEnqueue()
+    }
+
+    private fun EnqueueResult.toSeedEnqueue(): SyncSeeder.SeedEnqueue = when (this) {
+        EnqueueResult.REJECTED_FULL -> SyncSeeder.SeedEnqueue.QUEUE_FULL
+        else -> SyncSeeder.SeedEnqueue.QUEUED
     }
 
     /** The cap guard for a row that is already a payload (the seed path). */
