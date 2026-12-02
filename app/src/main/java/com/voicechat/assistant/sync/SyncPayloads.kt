@@ -145,12 +145,14 @@ object SyncMapper {
         payload = encode(
             ChatPayload(
                 id = entity.id,
-                title = entity.title,
+                // Capped to the rule's limit, so an over-long title can never be a
+                // document the server refuses.
+                title = SyncLimits.cap(entity.title, SyncLimits.CHAT_TITLE),
                 createdAt = entity.createdAt,
                 updatedAt = entity.updatedAt,
                 updatedBy = entity.updatedBy,
                 deleted = entity.deleted,
-                preview = entity.preview,
+                preview = SyncLimits.cap(entity.preview, SyncLimits.CHAT_PREVIEW),
             ),
         ),
     )
@@ -180,7 +182,7 @@ object SyncMapper {
                 chatId = entity.chatId,
                 role = entity.role,
                 kind = entity.kind,
-                text = entity.text,
+                text = SyncLimits.cap(entity.text, SyncLimits.MESSAGE_TEXT),
                 createdAt = entity.createdAt,
                 updatedAt = entity.updatedAt,
                 updatedBy = entity.updatedBy,
@@ -224,10 +226,10 @@ object SyncMapper {
         payload = encode(
             MemoryFactPayload(
                 id = entity.id,
-                kind = entity.kind,
-                subject = entity.subject,
-                text = entity.text,
-                keywords = entity.keywords,
+                kind = SyncLimits.cap(entity.kind, SyncLimits.MEMORY_KIND),
+                subject = SyncLimits.cap(entity.subject, SyncLimits.MEMORY_SUBJECT),
+                text = SyncLimits.cap(entity.text, SyncLimits.MEMORY_TEXT),
+                keywords = SyncLimits.cap(entity.keywords, SyncLimits.MEMORY_KEYWORDS),
                 confidence = entity.confidence,
                 pinned = entity.pinned,
                 createdAt = entity.createdAt,
@@ -272,9 +274,9 @@ object SyncMapper {
         stamp = stamp,
         payload = encode(
             TutorProgressPayload(
-                progressJson = TutorProgress.json.encodeToString(
-                    TutorProgress.serializer(),
-                    progress,
+                progressJson = SyncLimits.cap(
+                    TutorProgress.json.encodeToString(TutorProgress.serializer(), progress),
+                    SyncLimits.TUTOR_PROGRESS_JSON,
                 ),
                 updatedAt = stamp.updatedAt,
                 updatedBy = stamp.updatedBy,

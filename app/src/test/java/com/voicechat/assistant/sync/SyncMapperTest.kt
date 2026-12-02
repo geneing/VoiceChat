@@ -61,7 +61,7 @@ class SyncMapperTest {
     fun `account-level documents have no mode segment`() {
         assertEquals("users/uid-1/settings/state", SyncPaths.path("uid-1", SyncKey.settings("voice")))
         assertEquals(
-            "users/uid-1/modes/spanish_tutor/tutor_progress",
+            "users/uid-1/modes/spanish_tutor/tutor_progress/state",
             SyncPaths.path("uid-1", SyncKey.progress()),
         )
     }
@@ -186,6 +186,23 @@ class SyncMapperTest {
 
         val deleted = record.copy(stamp = record.stamp.copy(deleted = true))
         assertNull(SyncMapper.tutorProgress(deleted, TutorProgress()))
+    }
+
+    @Test
+    fun `an over-long value is capped to what the rules accept`() {
+        val long = MessageEntity(
+            id = "msg-1",
+            chatId = "chat-1",
+            role = "USER",
+            kind = "TEXT",
+            text = "x".repeat(30_000),
+            createdAt = 1,
+            updatedAt = 1,
+        )
+        val record = SyncMapper.message(mode, long)
+        val text = com.voicechat.assistant.sync.SyncLimits.cap(long.text, 20_000)
+        assertEquals(text, record.payload["text"]?.toString()?.trim('"'))
+        assertTrue("the payload must fit the rule", (record.payload["text"]?.toString()?.length ?: 0) <= 20_002)
     }
 
     @Test

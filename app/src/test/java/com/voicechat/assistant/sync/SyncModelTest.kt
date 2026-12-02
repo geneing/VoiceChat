@@ -62,6 +62,28 @@ class SyncModelTest {
     }
 
     @Test
+    fun `every document path has an even number of segments`() {
+        // Firestore rejects a document reference with an odd segment count, and the
+        // tutor record used to be `users/{uid}/modes/{mode}/tutor_progress` (five),
+        // which threw at runtime instead of syncing.
+        val keys = listOf(
+            SyncKey.record(SyncCollection.CHATS, ConversationMode.ASSISTANT, "chat-1"),
+            SyncKey.record(SyncCollection.MESSAGES, ConversationMode.SPANISH_TUTOR, "msg-1"),
+            SyncKey.record(SyncCollection.MEMORY, ConversationMode.ASSISTANT, "fact-1"),
+            SyncKey.progress(ConversationMode.SPANISH_TUTOR),
+            SyncKey.settings("voice"),
+        )
+        keys.forEach { key ->
+            val segments = SyncPaths.path("uid-1", key).split('/')
+            assertEquals(
+                "odd path for ${key.collection.wire}: ${SyncPaths.path("uid-1", key)}",
+                0,
+                segments.size % 2,
+            )
+        }
+    }
+
+    @Test
     fun `flush order puts parents before children`() {
         assertEquals(0, SyncCollection.CHATS.flushOrder)
         assertEquals(1, SyncCollection.MESSAGES.flushOrder)

@@ -23,6 +23,7 @@ import com.voicechat.assistant.sync.SyncPaths
 import com.voicechat.assistant.sync.SyncRecord
 import com.voicechat.assistant.sync.SyncRemote
 import com.voicechat.assistant.sync.SyncRemoteException
+import com.voicechat.assistant.sync.SyncRemoteFailure
 import com.voicechat.assistant.sync.VersionStamp
 import com.voicechat.assistant.tutor.ConversationMode
 import kotlinx.coroutines.CancellationException
@@ -70,19 +71,21 @@ class FirestoreSyncRemote(
                 if (key is String) devices[key] = value
             }
             val previous = devices[deviceId] as? Map<*, *>
-            val registeredAt = (previous?.get("registeredAt") as? Number)?.toLong() ?: now
+            // Server timestamps, because the retention rule compares these with the
+            // tombstone's server write time; a device clock would make the two
+            // incomparable.
             devices[deviceId] = mapOf(
                 "name" to deviceName,
                 "platform" to "android",
-                "registeredAt" to registeredAt,
-                "lastSeenAt" to now,
+                "registeredAt" to (previous?.get("registeredAt") ?: FieldValue.serverTimestamp()),
+                "lastSeenAt" to FieldValue.serverTimestamp(),
             )
             val document = mutableMapOf<String, Any?>()
             document.putAll(existing.orEmpty())
             email?.takeIf { it.isNotBlank() }?.let { document["email"] = it }
             displayName?.takeIf { it.isNotBlank() }?.let { document["displayName"] = it }
             document["createdAt"] = (existing?.get("createdAt") as? Number)?.toLong() ?: now
-            document["lastSeenAt"] = now
+            document["lastSeenAt"] = FieldValue.serverTimestamp()
             document["devices"] = devices
             return document
         }
@@ -108,17 +111,25 @@ class FirestoreSyncRemote(
             return document
         }
 
-        /** Codes a retry can fix. Everything else is a document or a permission problem. */
-        fun isRetryable(code: FirebaseFirestoreException.Code): Boolean = when (code) {
+        /**
+         * How a Firestore failure must be handled. The three groups are not
+         * interchangeable: a permission denial is not a bad document, and treating
+         * it as one would skip the whole queue and report success.
+         */
+        fun failureFor(code: FirebaseFirestoreException.Code): SyncRemoteFailure = when (code) {
             FirebaseFirestoreException.Code.UNAVAILABLE,
             FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
             FirebaseFirestoreException.Code.INTERNAL,
             FirebaseFirestoreException.Code.ABORTED,
             FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED,
             FirebaseFirestoreException.Code.UNKNOWN,
-            -> true
+            -> SyncRemoteFailure.TRANSIENT
 
-            else -> false
+            FirebaseFirestoreException.Code.PERMISSION_DENIED,
+            FirebaseFirestoreException.Code.UNAUTHENTICATED,
+            -> SyncRemoteFailure.ACCOUNT_DENIED
+
+            else -> SyncRemoteFailure.DOCUMENT_REJECTED
         }
     }
 
@@ -129,7 +140,10 @@ class FirestoreSyncRemote(
         // merged into it instead of replacing it.
         if (entry.key.collection == SyncCollection.SETTINGS) {
             val payload = entry.payload?.let { SyncMapper.decode<SettingsPayload>(it) }
-                ?: throw SyncRemoteException("unreadable settings payload", retryable = false)
+                ?: throw SyncRemoteException(
+                    "unreadable settings payload",
+                    SyncRemoteFailure.DOCUMENT_REJECTED,
+                )
             writeSettings(payload.fields, entry.updatedBy)
             return@guarded 0L
         }
@@ -291,10 +305,17 @@ class FirestoreSyncRemote(
             val entry = value as? Map<*, *> ?: return@mapNotNull null
             DevicePresence(
                 deviceId = key,
-                registeredAt = (entry["registeredAt"] as? Number)?.toLong() ?: 0L,
-                lastSeenAt = (entry["lastSeenAt"] as? Number)?.toLong() ?: 0L,
+                registeredAt = serverMillis(entry["registeredAt"]),
+                lastSeenAt = serverMillis(entry["lastSeenAt"]),
             )
         }
+    }
+
+    /** A Firestore Timestamp or a number, as milliseconds. */
+    private fun serverMillis(value: Any?): Long = when (value) {
+        is com.google.firebase.Timestamp -> value.toDate().time
+        is Number -> value.toLong()
+        else -> 0L
     }
 
     private val settingsPath: String
@@ -406,14 +427,15 @@ class FirestoreSyncRemote(
     } catch (error: FirebaseFirestoreException) {
         throw SyncRemoteException(
             message = "$operation: ${error.message ?: error.code.name}",
-            retryable = isRetryable(error.code),
+            failure = failureFor(error.code),
+            code = error.code.name,
             cause = error,
         )
     } catch (error: IllegalStateException) {
         // No default FirebaseApp: a build/configuration problem, not a retry.
         throw SyncRemoteException(
             message = "$operation: ${error.message ?: "Firebase is not initialised"}",
-            retryable = false,
+            failure = SyncRemoteFailure.MISCONFIGURED,
             cause = error,
         )
     }

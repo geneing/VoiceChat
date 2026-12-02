@@ -54,7 +54,7 @@ data class SyncKey(
 
     companion object {
         const val SETTINGS_RECORD_ID = "state"
-        const val PROGRESS_RECORD_ID = "progress"
+        const val PROGRESS_RECORD_ID = "state"
 
         fun settings(field: String): SyncKey =
             SyncKey(SyncCollection.SETTINGS, null, SETTINGS_RECORD_ID, field)
@@ -132,8 +132,11 @@ object SyncPaths {
 
     fun path(uid: String, key: SyncKey): String = when (key.collection) {
         SyncCollection.SETTINGS -> "users/$uid/settings/${key.recordId}"
+        // A document path needs an even number of segments: the tutor record is
+        // `…/tutor_progress/state`, not `…/tutor_progress` (which Firestore rejects
+        // as an invalid reference at runtime).
         SyncCollection.TUTOR_PROGRESS ->
-            "users/$uid/modes/${modeKey(key.mode)}/tutor_progress"
+            "users/$uid/modes/${modeKey(key.mode)}/tutor_progress/${key.recordId}"
         else ->
             "users/$uid/modes/${modeKey(key.mode)}/${key.collection.wire}/${key.recordId}"
     }

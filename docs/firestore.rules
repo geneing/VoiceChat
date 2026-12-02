@@ -38,9 +38,19 @@ service cloud.firestore {
         && request.resource.data.deleted is bool;
     }
 
-    // A delete is the metadata only; no live field is required or expected.
+    // A delete is the metadata only; no live field is required or expected. The
+    // key count is bounded so "deleted: true" cannot be used to smuggle an
+    // unbounded body past the per-field caps.
     function isTombstone() {
-      return request.resource.data.deleted == true;
+      return request.resource.data.deleted == true
+        && request.resource.data.keys().size() <= 8;
+    }
+
+    // The account's identity fields are bounded but not pinned: a Google name or
+    // email can change, and pinning them would deny every write after it does.
+    function boundedProfile() {
+      return (!('email' in request.resource.data) || short(request.resource.data.email, 320))
+        && (!('displayName' in request.resource.data) || short(request.resource.data.displayName, 120));
     }
 
     function idMatchesDocId() {
@@ -98,15 +108,12 @@ service cloud.firestore {
       allow create: if ownsUser(uid)
         && request.resource.data.keys().hasAll(['createdAt', 'devices'])
         && request.resource.data.devices is map
-        && request.resource.data.createdAt is int;
+        && request.resource.data.createdAt is int
+        && boundedProfile();
       allow update: if ownsUser(uid)
         && request.resource.data.devices is map
         && request.resource.data.createdAt == resource.data.createdAt
-        // A metadata-only client must not blank the account's identity.
-        && (!('email' in request.resource.data)
-             || request.resource.data.email == resource.data.get('email', request.resource.data.email))
-        && (!('displayName' in request.resource.data)
-             || request.resource.data.displayName == resource.data.get('displayName', request.resource.data.displayName));
+        && boundedProfile();
       allow delete: if false;
     }
 
