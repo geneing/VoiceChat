@@ -8,8 +8,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [ChatEntity::class, MessageEntity::class, MemoryFactEntity::class],
-    version = 3,
+    entities = [
+        ChatEntity::class,
+        MessageEntity::class,
+        MemoryFactEntity::class,
+        SyncOutboxEntity::class,
+    ],
+    version = 4,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -19,6 +24,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
 
     abstract fun memoryDao(): MemoryDao
+
+    abstract fun syncOutboxDao(): SyncOutboxDao
 
     companion object {
 
@@ -73,9 +80,22 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Adds the offline outbox (`sync_outbox`). A new table, so no existing
+         * row is touched; the outbox survives process death, which is what makes
+         * an offline write uploadable after the app is killed.
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                SyncMigrations.V3_TO_V4.forEach { statement ->
+                    db.execSQL(statement)
+                }
+            }
+        }
+
         fun build(context: Context, name: String = "voicechat.db"): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, name)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .fallbackToDestructiveMigration(dropAllTables = false)
                 .build()
     }

@@ -11,11 +11,12 @@ import androidx.room.PrimaryKey
  *
  * - [deleted] is the tombstone. A delete is a row that stays behind so another
  *   device learns about it instead of re-uploading the record it still holds.
+ *   Every user-facing query filters `deleted = 0` (see [ChatQueries] etc.).
  * - [updatedBy] is the install id that wrote the current version. It breaks a
  *   tie between two edits made in the same millisecond; the local clock alone
  *   cannot, and two devices must converge on the same winner.
  *
- * `updatedAt` already exists on chats and memory facts and is added to messages
+ * `updatedAt` already exists on chats and memory facts and was added to messages
  * by `MIGRATION_2_3`. Ids are client-generated UUIDs and were already stable, so
  * they double as the remote document id; nothing is re-keyed.
  *
@@ -106,4 +107,37 @@ data class MemoryFactEntity(
     val sourceChatId: String? = null,
     @ColumnInfo(defaultValue = "0") val deleted: Boolean = false,
     @ColumnInfo(defaultValue = "''") val updatedBy: String = "",
+)
+
+/**
+ * The offline outbox, one row per pending record change.
+ *
+ * It lives in the assistant database (`voicechat.db`): the outbox is
+ * account-level and spans both conversation modes, so it must not be duplicated
+ * per mode. The tutor database gets the same table only because both databases
+ * share one schema and one migration list; nothing writes to it there.
+ *
+ * The primary key is the queue key, which is also what makes the outbox coalesce
+ * per record: a second change of the same record replaces the row instead of
+ * appending. See `OutboxStore` and `sync/SyncOutbox`.
+ */
+@Entity(
+    tableName = "sync_outbox",
+    primaryKeys = ["collection", "mode", "recordId", "field"],
+    indices = [Index("updatedAt")],
+)
+data class SyncOutboxEntity(
+    val collection: String,
+    val mode: String,
+    val recordId: String,
+    val field: String,
+    /** `UPSERT` or `DELETE` (`OutboundOp` in the sync package). */
+    val op: String,
+    val updatedAt: Long,
+    val updatedBy: String,
+    /** The document body; null for a tombstone. */
+    val payloadJson: String? = null,
+    val enqueuedAt: Long,
+    val attempts: Int = 0,
+    val lastError: String? = null,
 )

@@ -4,26 +4,52 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+/**
+ * Reads are filtered to live rows here, not in the UI: a tombstone must be
+ * invisible to history, search, rename and counts, and keeping that rule in the
+ * SQL is the only way it cannot be forgotten at a call site.
+ */
 @Dao
 interface ChatDao {
 
-    @Query("SELECT * FROM chats ORDER BY updatedAt DESC")
+    @Query(ChatQueries.LIST_LIVE)
     fun observeAll(): Flow<List<ChatEntity>>
 
-    @Query("SELECT * FROM chats WHERE id = :id")
+    @Query(ChatQueries.FIND_LIVE)
     suspend fun find(id: String): ChatEntity?
+
+    /** Unfiltered: only the sync adapter may look at a tombstone. */
+    @Query(ChatQueries.FIND_ANY)
+    suspend fun findRow(id: String): ChatEntity?
+
+    @Query(ChatQueries.UPDATED_AFTER)
+    suspend fun updatedAfter(since: Long, limit: Int): List<ChatEntity>
+
+    @Query(ChatQueries.TOMBSTONES)
+    suspend fun tombstones(limit: Int): List<ChatEntity>
+
+    @Query(ChatQueries.COUNT_LIVE)
+    suspend fun count(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(chat: ChatEntity)
 
-    @Query("UPDATE chats SET title = :title, updatedAt = :updatedAt WHERE id = :id")
-    suspend fun rename(id: String, title: String, updatedAt: Long)
+    @Query(ChatQueries.RENAME_LIVE)
+    suspend fun rename(id: String, title: String, updatedAt: Long, updatedBy: String)
 
-    @Query("UPDATE chats SET updatedAt = :updatedAt, preview = :preview WHERE id = :id")
-    suspend fun touch(id: String, updatedAt: Long, preview: String)
+    @Query(ChatQueries.TOUCH_LIVE)
+    suspend fun touch(id: String, updatedAt: Long, preview: String, updatedBy: String)
 
+    @Query(ChatQueries.TOMBSTONE)
+    suspend fun tombstone(id: String, updatedAt: Long, updatedBy: String)
+
+    @Query(ChatQueries.DELETE_TOMBSTONE)
+    suspend fun deleteTombstone(id: String)
+
+    /** Hard delete, used only by the tombstone purge once every device has seen it. */
     @Query("DELETE FROM chats WHERE id = :id")
     suspend fun delete(id: String)
 }
@@ -31,18 +57,41 @@ interface ChatDao {
 @Dao
 interface MessageDao {
 
-    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY createdAt ASC")
+    @Query(MessageQueries.LIST_LIVE)
     fun observeForChat(chatId: String): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE id = :id")
+    @Query(MessageQueries.FIND_LIVE)
     suspend fun find(id: String): MessageEntity?
 
-    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY createdAt DESC LIMIT 1")
+    /** Unfiltered: only the sync adapter may look at a tombstone. */
+    @Query(MessageQueries.FIND_ANY)
+    suspend fun findRow(id: String): MessageEntity?
+
+    @Query(MessageQueries.LAST_LIVE)
     suspend fun lastForChat(chatId: String): MessageEntity?
+
+    @Query(MessageQueries.UPDATED_AFTER)
+    suspend fun updatedAfter(since: Long, limit: Int): List<MessageEntity>
+
+    @Query(MessageQueries.TOMBSTONES)
+    suspend fun tombstones(limit: Int): List<MessageEntity>
+
+    @Query(MessageQueries.IDS_FOR_CHAT)
+    suspend fun idsForChat(chatId: String): List<String>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(message: MessageEntity)
 
+    @Query(MessageQueries.TOMBSTONE)
+    suspend fun tombstone(id: String, updatedAt: Long, updatedBy: String)
+
+    @Query(MessageQueries.TOMBSTONE_CHAT)
+    suspend fun tombstoneChat(chatId: String, updatedAt: Long, updatedBy: String)
+
+    @Query(MessageQueries.DELETE_TOMBSTONE)
+    suspend fun deleteTombstone(id: String)
+
+    /** Hard delete, used only by the tombstone purge. */
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun delete(id: String)
 
@@ -53,47 +102,91 @@ interface MessageDao {
 @Dao
 interface MemoryDao {
 
-    @Query("SELECT * FROM memory_facts")
+    @Query(MemoryQueries.LIST_LIVE)
     fun observeAll(): Flow<List<MemoryFactEntity>>
 
-    @Query("SELECT * FROM memory_facts")
+    @Query(MemoryQueries.LIST_LIVE)
     suspend fun all(): List<MemoryFactEntity>
 
-    @Query("SELECT * FROM memory_facts WHERE id = :id")
+    @Query(MemoryQueries.FIND_LIVE)
     suspend fun find(id: String): MemoryFactEntity?
 
-    @Query("SELECT * FROM memory_facts WHERE kind = :kind AND subject = :subject LIMIT 1")
+    /** Unfiltered: only the sync adapter may look at a tombstone. */
+    @Query(MemoryQueries.FIND_ANY)
+    suspend fun findRow(id: String): MemoryFactEntity?
+
+    @Query(MemoryQueries.FIND_BY_SUBJECT_LIVE)
     suspend fun findBySubject(kind: String, subject: String): MemoryFactEntity?
+
+    /** Includes a tombstoned twin, which the pull dedupe needs to see. */
+    @Query(MemoryQueries.FIND_BY_SUBJECT_ANY)
+    suspend fun findBySubjectRow(kind: String, subject: String): MemoryFactEntity?
+
+    @Query(MemoryQueries.UPDATED_AFTER)
+    suspend fun updatedAfter(since: Long, limit: Int): List<MemoryFactEntity>
+
+    @Query(MemoryQueries.TOMBSTONES)
+    suspend fun tombstones(limit: Int): List<MemoryFactEntity>
+
+    @Query(MemoryQueries.LIVE_IDS)
+    suspend fun liveIds(): List<String>
+
+    @Query(MemoryQueries.COUNT_LIVE)
+    suspend fun count(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(fact: MemoryFactEntity)
 
-    @Query(
-        "UPDATE memory_facts SET text = :text, keywords = :keywords, updatedAt = :updatedAt " +
-            "WHERE id = :id",
-    )
-    suspend fun edit(id: String, text: String, keywords: String, updatedAt: Long)
+    @Query(MemoryQueries.EDIT_LIVE)
+    suspend fun edit(id: String, text: String, keywords: String, updatedAt: Long, updatedBy: String)
 
-    @Query(
-        "UPDATE memory_facts SET lastUsedAt = :now, useCount = useCount + 1 " +
-            "WHERE id IN (:ids)",
-    )
+    @Query(MemoryQueries.MARK_USED)
     suspend fun markUsed(ids: List<String>, now: Long)
 
+    @Query(MemoryQueries.TOMBSTONE)
+    suspend fun tombstone(id: String, updatedAt: Long, updatedBy: String)
+
+    @Query(MemoryQueries.TOMBSTONE_ALL)
+    suspend fun tombstoneAll(updatedAt: Long, updatedBy: String)
+
+    @Query(MemoryQueries.DELETE_TOMBSTONE)
+    suspend fun deleteTombstone(id: String)
+
+    /** Hard delete, used only by the tombstone purge. */
     @Query("DELETE FROM memory_facts WHERE id = :id")
     suspend fun delete(id: String)
 
-    @Query("DELETE FROM memory_facts")
-    suspend fun deleteAll()
+    /** Hard delete of a live duplicate the pull dedupe resolved in favour of another row. */
+    @Query("DELETE FROM memory_facts WHERE id = :id")
+    suspend fun deleteRow(id: String)
+}
 
-    @Query("SELECT COUNT(*) FROM memory_facts")
+/**
+ * The outbox table. Reads are whole-table on purpose: the queue is small, the
+ * coalescing logic is the pure `sync/SyncOutbox`, and every mutation rewrites
+ * the table in one transaction through [OutboxStore].
+ */
+@Dao
+interface SyncOutboxDao {
+
+    @Query("SELECT * FROM sync_outbox")
+    fun observeAll(): Flow<List<SyncOutboxEntity>>
+
+    @Query("SELECT * FROM sync_outbox")
+    suspend fun all(): List<SyncOutboxEntity>
+
+    @Query("SELECT COUNT(*) FROM sync_outbox")
     suspend fun count(): Int
 
-    /** Drops the least useful facts first, never a pinned one. */
-    @Query(
-        "DELETE FROM memory_facts WHERE id IN (" +
-            "SELECT id FROM memory_facts WHERE pinned = 0 " +
-            "ORDER BY lastUsedAt ASC, useCount ASC, updatedAt ASC LIMIT :excess)",
-    )
-    suspend fun prune(excess: Int)
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(rows: List<SyncOutboxEntity>)
+
+    @Query("DELETE FROM sync_outbox")
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun replaceAll(rows: List<SyncOutboxEntity>) {
+        deleteAll()
+        if (rows.isNotEmpty()) insertAll(rows)
+    }
 }

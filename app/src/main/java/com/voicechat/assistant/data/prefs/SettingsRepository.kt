@@ -92,6 +92,18 @@ data class AppSettings(
 
 class SettingsRepository(private val context: Context) {
 
+    /**
+     * The outbox writer, attached once at startup. A lambda keeps the repository
+     * free of the sync package and of a constructor cycle: the recorder needs the
+     * DataStore this class owns, and the repository must exist first.
+     */
+    @Volatile
+    private var recorder: com.voicechat.assistant.cloud.SyncRecorder? = null
+
+    fun attachSync(recorder: com.voicechat.assistant.cloud.SyncRecorder) {
+        this.recorder = recorder
+    }
+
     private companion object {
         /** Values that earlier builds wrote into preferences as defaults. */
         const val LEGACY_VAD_THRESHOLD = 0.5f
@@ -250,19 +262,36 @@ class SettingsRepository(private val context: Context) {
      * has none). A stored prompt that is still one of the file's known
      * defaults is replaced, so new wording reaches the install; a prompt the
      * user wrote is kept.
+     *
+     * The rewrite only reaches the outbox when the text actually changed: this
+     * runs on every start, and queueing an unchanged prompt would push a
+     * build-time default over a value the other device wrote five minutes ago.
      */
     suspend fun applyPromptMigration() {
         val catalog = PromptCatalog.current
         if (catalog.version <= 0) return
+        var before: AppSettings? = null
+        var after: AppSettings? = null
         context.dataStore.edit { prefs ->
-            if ((prefs[Keys.promptVersion] ?: 0) >= catalog.version) return@edit
-            val stored = prefs[Keys.instructions]
-            if (stored.isNullOrBlank() ||
-                catalog.knownDefaults.any { sameText(it, stored) }
-            ) {
-                prefs[Keys.instructions] = catalog.defaultPrompt
+            before = toSettings(prefs)
+            if ((prefs[Keys.promptVersion] ?: 0) < catalog.version) {
+                val stored = prefs[Keys.instructions]
+                if (stored.isNullOrBlank() ||
+                    catalog.knownDefaults.any { sameText(it, stored) }
+                ) {
+                    prefs[Keys.instructions] = catalog.defaultPrompt
+                }
+                prefs[Keys.promptVersion] = catalog.version
             }
-            prefs[Keys.promptVersion] = catalog.version
+            after = toSettings(prefs)
+        }
+        val changedFrom = before
+        val changedTo = after
+        val sync = recorder
+        if (sync != null && changedFrom != null && changedTo != null &&
+            changedFrom.instructions != changedTo.instructions
+        ) {
+            enqueueSettingsChange(sync, changedFrom, changedTo)
         }
     }
 
@@ -276,7 +305,41 @@ class SettingsRepository(private val context: Context) {
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         // Read inside the edit so a concurrent one-time migration (or another
         // writer) is never overwritten by a stale snapshot.
-        context.dataStore.edit { prefs -> writeAll(prefs, transform(toSettings(prefs))) }
+        var before: AppSettings? = null
+        var after: AppSettings? = null
+        context.dataStore.edit { prefs ->
+            val current = toSettings(prefs)
+            val next = transform(current)
+            before = current
+            after = next
+            writeAll(prefs, next)
+        }
+        val changedFrom = before
+        val changedTo = after
+        val sync = recorder
+        if (sync != null && changedFrom != null && changedTo != null) {
+            enqueueSettingsChange(sync, changedFrom, changedTo)
+        }
+    }
+
+    /**
+     * Applies values that came from another device. Unlike [update] it does not
+     * queue them again — they are already on the server, and re-uploading a
+     * pulled value is the shortest path to a sync loop.
+     */
+    suspend fun applyRemote(transform: (AppSettings) -> AppSettings) {
+        context.dataStore.edit { prefs ->
+            writeAll(prefs, transform(toSettings(prefs)))
+        }
+    }
+
+    private suspend fun enqueueSettingsChange(
+        sync: com.voicechat.assistant.cloud.SyncRecorder,
+        before: AppSettings,
+        after: AppSettings,
+    ) {
+        if (com.voicechat.assistant.sync.SettingsSync.changes(before, after).isEmpty()) return
+        sync.settingsChanged(before, after, sync.stamp())
     }
 
     suspend fun addUsage(inputTokens: Int, outputTokens: Int, costUsd: Double) {

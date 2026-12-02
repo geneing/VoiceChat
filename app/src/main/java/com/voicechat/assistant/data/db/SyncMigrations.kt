@@ -32,4 +32,26 @@ object SyncMigrations {
         "ALTER TABLE `memory_facts` ADD COLUMN `updatedBy` TEXT NOT NULL DEFAULT ''",
         "CREATE INDEX IF NOT EXISTS `index_memory_facts_updatedAt` ON `memory_facts` (`updatedAt`)",
     )
+
+    /**
+     * The offline outbox. It is a new table, so nothing existing is touched and
+     * the defaults of the columns are left to Room's own schema
+     * (`NOT NULL` without a default): a fresh table has no rows to backfill.
+     */
+    val V3_TO_V4: List<String> = listOf(
+        "CREATE TABLE IF NOT EXISTS `sync_outbox` (" +
+            "`collection` TEXT NOT NULL, " +
+            "`mode` TEXT NOT NULL, " +
+            "`recordId` TEXT NOT NULL, " +
+            "`field` TEXT NOT NULL, " +
+            "`op` TEXT NOT NULL, " +
+            "`updatedAt` INTEGER NOT NULL, " +
+            "`updatedBy` TEXT NOT NULL, " +
+            "`payloadJson` TEXT, " +
+            "`enqueuedAt` INTEGER NOT NULL, " +
+            "`attempts` INTEGER NOT NULL, " +
+            "`lastError` TEXT, " +
+            "PRIMARY KEY(`collection`, `mode`, `recordId`, `field`))",
+        "CREATE INDEX IF NOT EXISTS `index_sync_outbox_updatedAt` ON `sync_outbox` (`updatedAt`)",
+    )
 }
