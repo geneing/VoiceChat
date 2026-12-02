@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [ChatEntity::class, MessageEntity::class, MemoryFactEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -52,9 +52,30 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Adds the cloud-sync metadata to every synced table: a tombstone flag, a
+         * per-record clock and the id of the device that wrote the version.
+         * `messages` gains `updatedAt`, which is backfilled from `createdAt`, and
+         * each table gains an `updatedAt` index for the incremental pull.
+         *
+         * The same migration runs for `voicechat.db` and `spanish-tutor.db`
+         * (they are separate `AppDatabase` instances), so both databases stay
+         * schema-compatible; the mode is a path segment, not a table.
+         *
+         * The statements live in [SyncMigrations] so `SyncMigrationSqlTest` can
+         * check them on the JVM.
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                SyncMigrations.V2_TO_V3.forEach { statement ->
+                    db.execSQL(statement)
+                }
+            }
+        }
+
         fun build(context: Context, name: String = "voicechat.db"): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, name)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .fallbackToDestructiveMigration(dropAllTables = false)
                 .build()
     }
