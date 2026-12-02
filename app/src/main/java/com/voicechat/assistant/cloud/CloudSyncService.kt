@@ -303,13 +303,25 @@ class CloudSyncService(
             runCatching { authOrNull()?.signOut() }
             stopListeners()
             _status.value = availability.status()
-            val discarded = outbox.drain() + outbox.drain()
-            if (uid != null) state.applySignOut(uid, discarded)
+            // Cursors first, queue second: a kill between the two must leave the
+            // queue intact with the cursors in front of it (re-walked on the next
+            // sign-in), never an empty queue with the cursors at the end.
+            val discarded = if (uid != null) {
+                SignOut.discardQueue(
+                    cursors = state.seedCursors(uid),
+                    snapshot = { outbox.snapshot() },
+                    drain = { outbox.drain() },
+                    persist = { cursors -> state.applySignOut(uid, cursors) },
+                )
+            } else {
+                outbox.clear()
+                null
+            }
             _lastSyncAt.value = 0L
             AppLog.info(
                 LogCategory.SYNC,
                 "Signed out of cloud sync",
-                "discarded=${discarded.size}",
+                "cursors=${discarded?.positions?.size ?: 0}",
             )
         }
     }
@@ -749,6 +761,9 @@ class CloudSyncService(
         state.setLastUid(account.uid)
         _pendingAccount.value = null
         _status.value = readyStatus()
+        // Sign-out cancelled the periodic worker; a confirmed second account needs
+        // it back in this same process.
+        SyncWorker.schedulePeriodic(context)
         startListeners(account.uid)
         syncNow(SyncTrigger.MANUAL)
     }

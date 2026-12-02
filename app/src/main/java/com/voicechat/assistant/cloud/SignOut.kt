@@ -19,6 +19,45 @@ import com.voicechat.assistant.sync.OutboxEntry
  */
 object SignOut {
 
+    /** How many snapshot/rewind/drain passes one sign-out makes for late writers. */
+    const val MAX_ROUNDS = 5
+
+    /**
+     * The sign-out sequence, in the only order that survives a process kill:
+     * **rewind the cursors first, remove the queue second**.
+     *
+     * If the process dies after the queue is drained but before the cursors are
+     * rewritten, the tail is gone and nothing is pending. The other order is
+     * benign: a kill leaves the queue intact and the cursors in front of it, so the
+     * next sign-in re-walks those rows (idempotent).
+     *
+     * A repository write that was already inside `outbox.enqueue` when the gate
+     * closed can land after the first drain; each extra round rewinds for it
+     * before removing it. [maxRounds] bounds the loop if a writer is pathological.
+     */
+    suspend fun discardQueue(
+        cursors: SeedCursors,
+        snapshot: suspend () -> List<OutboxEntry>,
+        drain: suspend () -> Unit,
+        persist: suspend (SeedCursors) -> Unit,
+        maxRounds: Int = MAX_ROUNDS,
+    ): SeedCursors {
+        var current = cursors
+        // Also writes the account-state reset (watermarks, last sync) for an empty queue.
+        persist(current)
+        for (round in 0 until maxRounds) {
+            val batch = snapshot()
+            if (batch.isEmpty()) break
+            val rewound = rewoundCursors(current, batch)
+            if (rewound != current) {
+                current = rewound
+                persist(current)
+            }
+            drain()
+        }
+        return current
+    }
+
     fun rewoundCursors(cursors: SeedCursors, discarded: List<OutboxEntry>): SeedCursors {
         // The earliest discarded row per collection is the one to resume before.
         val earliest = mutableMapOf<Pair<com.voicechat.assistant.tutor.ConversationMode?, com.voicechat.assistant.sync.SyncCollection>, Long>()

@@ -10,6 +10,7 @@ import com.voicechat.assistant.tutor.ConversationMode
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -99,6 +100,68 @@ class SignOutTest {
             setOf("chat-07", "chat-08", "chat-09", "chat-10"),
             requeued.map { it.key.recordId }.toSet(),
         )
+    }
+
+    /**
+     * The order that survives a kill: the cursors are persisted **before** the
+     * queue is removed. A process that dies after the drain but before the persist
+     * loses the tail; the other order only causes an idempotent re-walk.
+     */
+    @Test
+    fun `cursors are rewritten before the queue is drained`() = runTest {
+        val queued = listOf(entry(SyncCollection.CHATS, "chat-3", 30))
+        val cursors = SeedCursors.EMPTY
+            .with(ConversationMode.ASSISTANT, SyncCollection.CHATS, SeedCursor(50, "chat-5"))
+        val events = mutableListOf<String>()
+
+        SignOut.discardQueue(
+            cursors = cursors,
+            snapshot = { events += "snapshot"; queued },
+            drain = { events += "drain" },
+            persist = { cursorsNow ->
+                events += "persist:" + cursorsNow.get(ConversationMode.ASSISTANT, SyncCollection.CHATS).recordId
+            },
+        )
+
+        val rewoundPersist = events.indexOfFirst { it == "persist:" }
+        val firstDrain = events.indexOf("drain")
+        assertTrue("the drain must happen", firstDrain >= 0)
+        assertTrue(
+            "the rewound cursors must be written before the queue disappears: $events",
+            rewoundPersist in 0 until firstDrain,
+        )
+    }
+
+    @Test
+    fun `a kill before the drain leaves the queue and rewound cursors`() = runTest {
+        // Simulates the process dying inside the drain: the queue is still there, so
+        // the persisted cursors must sit in front of every queued row.
+        val rows = (7..10).map {
+            entry(SyncCollection.CHATS, "chat-%02d".format(it), it.toLong())
+        }
+        val start = SeedCursors.EMPTY
+            .with(ConversationMode.ASSISTANT, SyncCollection.CHATS, SeedCursor(10, "chat-10"))
+        var persisted = start
+        val queue = rows.toMutableList()
+
+        val failure = runCatching {
+            SignOut.discardQueue(
+                cursors = start,
+                snapshot = { queue.toList() },
+                drain = { error("killed before the drain") },
+                persist = { persisted = it },
+            )
+        }
+        assertTrue("the drain failure must propagate", failure.isFailure)
+
+        queue.forEach { row ->
+            assertFalse(
+                "the cursor must not skip the still-queued ${row.key.recordId}",
+                persisted.get(ConversationMode.ASSISTANT, SyncCollection.CHATS)
+                    .covers(row.updatedAt, row.key.recordId),
+            )
+        }
+        assertEquals("the queue is untouched", rows.size, queue.size)
     }
 
     @Test

@@ -370,6 +370,9 @@ under one mutex; the engine talks to it through `OutboxGateway`. The rules:
   next sign-in re-walks only the tail (idempotent). The pull watermarks and the
   last-sync time are forgotten; the device id/name, the per-field settings stamps
   and the per-account seed cursors are kept. No cycle runs concurrently with it.
+  **The order is cursors first, queue second** (`SignOut.discardQueue`): a process
+  killed between the two leaves the queue intact with the cursors in front of it
+  (re-walked next time), never an empty queue with the cursors at the end.
 - **A closed gate stops the seed without advancing.** If the account goes away
   mid-walk (Sign out, an auth change), the recorder reports "gate closed" and the
   walk returns with no progress recorded; rows it queued before that are handled by

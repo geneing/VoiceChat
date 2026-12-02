@@ -158,13 +158,12 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
      * uploaded, so keeping them past a discarded tail loses those rows for good.
      * See [SignOut].
      */
-    suspend fun applySignOut(uid: String, discarded: List<com.voicechat.assistant.sync.OutboxEntry>) {
+    suspend fun applySignOut(uid: String, cursors: SeedCursors) {
         data.edit { prefs ->
             prefs.remove(watermarksKey)
             prefs.remove(lastSyncKey)
             val all = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]).toMutableMap()
-            val current = all[uid] ?: SeedCursors.EMPTY
-            all[uid] = SignOut.rewoundCursors(current, discarded)
+            all[uid] = cursors
             prefs[seededCursorsKey] = CloudStateCodec.encodeSeedCursors(all)
         }
     }

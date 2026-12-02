@@ -222,5 +222,6 @@ private fun SignedInRow(
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    // A cycle that is running must finish before the queue is discarded.\n    TextButton(onClick = onSignOut, enabled = !busy) { Text("Sign out") }
+    // A cycle that is running must finish before the queue is discarded.
+    TextButton(onClick = onSignOut, enabled = !busy) { Text("Sign out") }
 }
