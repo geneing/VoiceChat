@@ -28,6 +28,10 @@ internal object ChatQueries {
             "WHERE id = :id AND deleted = 0"
     const val TOMBSTONES =
         "SELECT * FROM chats WHERE deleted = 1 ORDER BY updatedAt ASC LIMIT :limit"
+    /** Tombstones old enough to purge whatever any device has seen (the backstop). */
+    const val TOMBSTONES_OLDER =
+        "SELECT * FROM chats WHERE deleted = 1 AND updatedAt < :cutoff " +
+            "ORDER BY updatedAt ASC LIMIT :limit"
     const val DELETE_TOMBSTONE = "DELETE FROM chats WHERE id = :id AND deleted = 1"
     const val COUNT_LIVE = "SELECT COUNT(*) FROM chats WHERE deleted = 0"
 }
@@ -51,6 +55,9 @@ internal object MessageQueries {
             "WHERE chatId = :chatId AND deleted = 0"
     const val TOMBSTONES =
         "SELECT * FROM messages WHERE deleted = 1 ORDER BY updatedAt ASC LIMIT :limit"
+    const val TOMBSTONES_OLDER =
+        "SELECT * FROM messages WHERE deleted = 1 AND updatedAt < :cutoff " +
+            "ORDER BY updatedAt ASC LIMIT :limit"
     const val DELETE_TOMBSTONE = "DELETE FROM messages WHERE id = :id AND deleted = 1"
 }
 
@@ -79,6 +86,9 @@ internal object MemoryQueries {
             "WHERE deleted = 0"
     const val TOMBSTONES =
         "SELECT * FROM memory_facts WHERE deleted = 1 ORDER BY updatedAt ASC LIMIT :limit"
+    const val TOMBSTONES_OLDER =
+        "SELECT * FROM memory_facts WHERE deleted = 1 AND updatedAt < :cutoff " +
+            "ORDER BY updatedAt ASC LIMIT :limit"
     const val DELETE_TOMBSTONE = "DELETE FROM memory_facts WHERE id = :id AND deleted = 1"
     const val COUNT_LIVE = "SELECT COUNT(*) FROM memory_facts WHERE deleted = 0"
     const val LIVE_IDS = "SELECT id FROM memory_facts WHERE deleted = 0"

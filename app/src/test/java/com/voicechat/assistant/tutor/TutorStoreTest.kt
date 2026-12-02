@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TutorStoreTest {
@@ -39,6 +40,20 @@ class TutorStoreTest {
         assertEquals("Quisiera dos tacos", reopened.snapshot().recentDialog.single().text)
         reopened.clear()
         assertEquals(TutorProgress(), store.snapshot())
+    }
+
+    @Test fun `a cleared record keeps its tombstone for the purge`() = runTest {
+        val store = TutorStore(PreferencesStore())
+        store.update(Json.parseToJsonElement("""{"summary":"Practiced ordering tacos"}""").jsonObject)
+        store.clear()
+
+        val record = store.syncRecord()
+        assertEquals("a cleared record must stay visible as a tombstone", true, record?.deleted)
+        assertTrue((record?.updatedAt ?: 0) > 0)
+
+        // Purging drops the marker entirely, and only then is there nothing to sync.
+        store.dropRemoteCopy()
+        assertEquals(null, store.syncRecord())
     }
 
     @Test fun `independent tutor stores never share progress`() = runTest {

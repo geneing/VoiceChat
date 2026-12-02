@@ -170,6 +170,11 @@ data class DevicePresence(
  * registered when the delete happened has synced since, or when the backstop
  * [retainMs] has passed (a device that never comes back must not pin tombstones
  * forever). Devices registered after the delete do not need to see it.
+ *
+ * The witness comparison uses the tombstone's **server** write time when the pull
+ * has one, because a device's `lastSeenAt` is a server timestamp too; comparing a
+ * server time with a device clock would make the rule meaningless. The [retainMs]
+ * backstop stays on the local clock, which is coarse enough for 90 days.
  */
 class TombstonePolicy(
     val retainMs: Long = DEFAULT_RETAIN_MS,
@@ -188,7 +193,11 @@ class TombstonePolicy(
     ): Boolean {
         if (!tombstone.deleted) return false
         if (now - tombstone.updatedAt >= retainMs) return true
-        val witnesses = devices.filter { it.deviceId != tombstone.updatedBy && it.registeredAt <= tombstone.updatedAt }
-        return witnesses.all { it.lastSeenAt >= tombstone.updatedAt }
+        // Server time when known: a device's lastSeenAt comes from the server.
+        val deletedAt = tombstone.serverTime ?: tombstone.updatedAt
+        val witnesses = devices.filter {
+            it.deviceId != tombstone.updatedBy && it.registeredAt <= deletedAt
+        }
+        return witnesses.all { it.lastSeenAt >= deletedAt }
     }
 }

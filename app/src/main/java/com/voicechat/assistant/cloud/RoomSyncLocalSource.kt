@@ -142,6 +142,24 @@ class RoomSyncLocalSource(
         else -> emptyList()
     }
 
+    override suspend fun tombstonesBefore(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        cutoff: Long,
+        limit: Int,
+    ): List<SyncRecord> = when (collection) {
+        SyncCollection.CHATS -> db.chatDao().tombstonesBefore(cutoff, limit)
+            .map { SyncMapper.chat(this.mode, it) }
+
+        SyncCollection.MESSAGES -> db.messageDao().tombstonesBefore(cutoff, limit)
+            .map { SyncMapper.message(this.mode, it) }
+
+        SyncCollection.MEMORY -> db.memoryDao().tombstonesBefore(cutoff, limit)
+            .map { SyncMapper.memoryFact(this.mode, it) }
+
+        else -> emptyList()
+    }
+
     override suspend fun purge(key: SyncKey) {
         when (key.collection) {
             SyncCollection.CHATS -> db.chatDao().deleteTombstone(key.recordId)
@@ -196,6 +214,19 @@ class CompositeSyncLocalSource(
         SyncCollection.TUTOR_PROGRESS -> progress.tombstones(collection, mode, limit)
         else -> byMode[mode ?: ConversationMode.ASSISTANT]
             ?.tombstones(collection, mode, limit)
+            .orEmpty()
+    }
+
+    override suspend fun tombstonesBefore(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        cutoff: Long,
+        limit: Int,
+    ): List<SyncRecord> = when (collection) {
+        SyncCollection.SETTINGS -> emptyList()
+        SyncCollection.TUTOR_PROGRESS -> progress.tombstonesBefore(collection, mode, cutoff, limit)
+        else -> byMode[mode ?: ConversationMode.ASSISTANT]
+            ?.tombstonesBefore(collection, mode, cutoff, limit)
             .orEmpty()
     }
 

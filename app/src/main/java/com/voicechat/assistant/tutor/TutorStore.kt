@@ -103,17 +103,27 @@ class TutorStore internal constructor(
 
     // --- sync --------------------------------------------------------------
 
-    /** The learning record as a synced document, or null when it was never written. */
+    /**
+     * The learning record as a synced document.
+     *
+     * A cleared record keeps its marker: `clear()` and a remote tombstone both
+     * remove the JSON, so returning null for the missing value would make the
+     * tombstone invisible and neither the local row nor the remote document could
+     * ever be purged.
+     */
     suspend fun syncRecord(): SyncRecord? {
         val prefs = data.data.first()
-        val json = prefs[key] ?: return null
-        val progress = TutorProgress.json.decodeFromString<TutorProgress>(json)
+        val deleted = prefs[deletedKey] == true
+        val json = prefs[key]
+        if (json == null && !deleted) return null
+        val progress = json?.let { TutorProgress.json.decodeFromString<TutorProgress>(it) }
+            ?: TutorProgress()
         return SyncMapper.tutorProgress(
             progress,
             VersionStamp(
                 updatedAt = prefs[updatedAtKey] ?: 0L,
                 updatedBy = prefs[updatedByKey].orEmpty(),
-                deleted = prefs[deletedKey] == true,
+                deleted = deleted,
             ),
         )
     }

@@ -47,6 +47,13 @@ class TutorProgressLocalSource(
         return if (record.deleted) listOf(record) else emptyList()
     }
 
+    override suspend fun tombstonesBefore(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        cutoff: Long,
+        limit: Int,
+    ): List<SyncRecord> = tombstones(collection, mode, limit).filter { it.updatedAt < cutoff }
+
     override suspend fun purge(key: SyncKey) {
         store.dropRemoteCopy()
     }

@@ -82,6 +82,28 @@ class TombstonePolicyTest {
     }
 
     @Test
+    fun `the witness rule compares server times, not a client clock`() {
+        // A device's lastSeenAt is a server timestamp. A tombstone whose client
+        // clock says 200 days but whose server write was a moment ago must be
+        // compared on the server time, or the rule is meaningless.
+        val deletedAt = 100 * day
+        val serverDeletedAt = deletedAt + 5 * day
+        val tombstone = VersionStamp(
+            updatedAt = deletedAt,
+            updatedBy = DEVICE_A,
+            deleted = true,
+            serverTime = serverDeletedAt,
+        )
+        val unseen = listOf(DevicePresence(DEVICE_B, registeredAt = 1, lastSeenAt = deletedAt))
+        assertFalse(
+            "device-b last synced before the server-side delete",
+            policy.shouldPurge(tombstone, unseen, now = deletedAt + 6 * day),
+        )
+        val seen = listOf(DevicePresence(DEVICE_B, registeredAt = 1, lastSeenAt = serverDeletedAt))
+        assertTrue(policy.shouldPurge(tombstone, seen, now = deletedAt + 6 * day))
+    }
+
+    @Test
     fun `the retention window is configurable and asserted`() {
         assertEquals(90L * day, TombstonePolicy.DEFAULT_RETAIN_MS)
         val short = TombstonePolicy(retainMs = day)

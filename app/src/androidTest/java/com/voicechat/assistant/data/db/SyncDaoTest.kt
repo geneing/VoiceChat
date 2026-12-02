@@ -178,7 +178,9 @@ class SyncDaoTest {
         )
         // A second row with the same (kind, subject) must never replace the first:
         // REPLACE used to delete it, which is how a pulled duplicate silently lost
-        // the local fact. The pull dedupe removes the loser explicitly instead.
+        // the local fact. @Upsert falls back to an update by primary key, affects
+        // zero rows for the twin and leaves the store consistent — the twin is
+        // dropped. The pull dedupe removes the loser explicitly before inserting.
         runCatching {
             db.memoryDao().upsert(
                 MemoryFactEntity(
@@ -194,6 +196,8 @@ class SyncDaoTest {
         val survivor = db.memoryDao().findBySubject("LOCATION", "home")
         assertNotNull("the existing fact must survive a duplicate insert", survivor)
         assertEquals("Berlin", survivor?.text)
+        assertEquals("the twin was dropped, not stored", 1, db.memoryDao().all().size)
+        assertNull(db.memoryDao().findRow("f2"))
     }
 
     @Test
@@ -228,6 +232,27 @@ class SyncDaoTest {
 
         val tombstones = db.chatDao().tombstones(100)
         assertEquals(listOf("gone"), tombstones.map { it.id })
+    }
+
+    @Test
+    fun thePurgeBackstopQueryFindsOldTombstonesBehindFreshOnes() = runBlocking {
+        // The purge has two sources: tombstones every device has seen, and the ones
+        // past the retention window. A page of fresh tombstones must not hide an
+        // expired one.
+        repeat(120) { index ->
+            db.chatDao().upsert(chat(id = "fresh-$index", updatedAt = 1_000L + index))
+            db.chatDao().tombstone("fresh-$index", 2_000L + index, "device-a")
+        }
+        db.chatDao().upsert(chat(id = "expired", updatedAt = 100))
+        db.chatDao().tombstone("expired", 500, "device-a")
+
+        // The backstop query is age-based, so the number of fresh tombstones
+        // cannot hide an expired one from it.
+        val older = db.chatDao().tombstonesBefore(cutoff = 1_000, limit = 10)
+        assertEquals(listOf("expired"), older.map { it.id })
+        // The presence-ordered query is oldest-first, so its first page also
+        // contains the expired one; both sources agree.
+        assertTrue(db.chatDao().tombstones(10).any { it.id == "expired" })
     }
 
     @Test

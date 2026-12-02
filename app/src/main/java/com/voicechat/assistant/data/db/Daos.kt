@@ -33,6 +33,9 @@ interface ChatDao {
     @Query(ChatQueries.TOMBSTONES)
     suspend fun tombstones(limit: Int): List<ChatEntity>
 
+    @Query(ChatQueries.TOMBSTONES_OLDER)
+    suspend fun tombstonesBefore(cutoff: Long, limit: Int): List<ChatEntity>
+
     @Query(ChatQueries.COUNT_LIVE)
     suspend fun count(): Int
 
@@ -89,6 +92,9 @@ interface MessageDao {
     @Query(MessageQueries.TOMBSTONES)
     suspend fun tombstones(limit: Int): List<MessageEntity>
 
+    @Query(MessageQueries.TOMBSTONES_OLDER)
+    suspend fun tombstonesBefore(cutoff: Long, limit: Int): List<MessageEntity>
+
     @Query(MessageQueries.IDS_FOR_CHAT)
     suspend fun idsForChat(chatId: String): List<String>
 
@@ -140,6 +146,9 @@ interface MemoryDao {
 
     @Query(MemoryQueries.TOMBSTONES)
     suspend fun tombstones(limit: Int): List<MemoryFactEntity>
+
+    @Query(MemoryQueries.TOMBSTONES_OLDER)
+    suspend fun tombstonesBefore(cutoff: Long, limit: Int): List<MemoryFactEntity>
 
     @Query(MemoryQueries.LIVE_IDS)
     suspend fun liveIds(): List<String>
