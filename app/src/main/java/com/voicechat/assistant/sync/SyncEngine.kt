@@ -107,14 +107,14 @@ data class PurgeReport(val purged: Int = 0, val failed: Int = 0)
 class SyncEngine(
     private val remote: SyncRemote,
     private val local: SyncLocalSource,
-    private val outbox: SyncOutbox,
+    private val outbox: OutboxGateway,
     private val clock: SkewClock,
     private val tombstonePolicy: TombstonePolicy = TombstonePolicy(),
     private val now: () -> Long = System::currentTimeMillis,
 ) {
 
     suspend fun flush(limit: Int = DEFAULT_BATCH): FlushReport {
-        val pending = outbox.pending().take(limit)
+        val pending = outbox.pending(limit)
         var report = FlushReport(attempted = pending.size)
         for (entry in pending) {
             val serverTime = try {
@@ -147,7 +147,26 @@ class SyncEngine(
         limit: Int = DEFAULT_BATCH,
     ): PullReport {
         val records = remote.list(collection, mode, since, limit)
-        var report = PullReport(collection = collection, mode = mode, nextWatermark = null)
+        return apply(records, collection, mode)
+    }
+
+    /**
+     * Applies documents that arrived from somewhere other than [pull] — the
+     * Firestore snapshot listeners — through exactly the same merge. Keeping one
+     * path is what stops a live update from behaving differently than a
+     * catch-up pull.
+     */
+    suspend fun apply(
+        records: List<SyncRecord>,
+        collection: SyncCollection? = null,
+        mode: ConversationMode? = null,
+    ): PullReport {
+        var report = PullReport(
+            collection = collection ?: records.firstOrNull()?.key?.collection
+                ?: SyncCollection.SETTINGS,
+            mode = mode,
+            nextWatermark = null,
+        )
         for (record in records) {
             clock.observe(record.updatedAt)
             report = report.copy(
@@ -212,7 +231,7 @@ class SyncEngine(
         return report
     }
 
-    private fun supersede(record: SyncRecord): Boolean =
+    private suspend fun supersede(record: SyncRecord): Boolean =
         outbox.dropSuperseded(record.key, record.updatedAt) != null
 
     companion object {

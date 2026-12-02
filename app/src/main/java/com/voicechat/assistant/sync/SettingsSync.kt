@@ -249,6 +249,31 @@ object SettingsSync {
         ),
     )
 
+    /**
+     * True when this device's version of one field beats the server's, by the same
+     * rule as every other record. Used by the Firestore transaction, which must
+     * not let a stale field overwrite a newer one written by another device.
+     *
+     * A tie is broken by the device id only: "a pending local change wins a tie"
+     * belongs to the pull, where the losing queue entry is reported; on the server
+     * both phones must pick the same winner or they would overwrite each other on
+     * every cycle.
+     */
+    fun fieldWins(local: PreferenceValue, remote: PreferenceValue?): Boolean {
+        if (remote == null) return true
+        val localRecord = SyncRecord(
+            key = SyncKey.settings("field"),
+            stamp = VersionStamp(local.t, local.d),
+            payload = JsonObject(emptyMap()),
+        )
+        val remoteRecord = SyncRecord(
+            key = SyncKey.settings("field"),
+            stamp = VersionStamp(remote.t, remote.d),
+            payload = JsonObject(emptyMap()),
+        )
+        return MergeResolver.decide(localRecord, remoteRecord, localPending = false).winner == MergeWinner.LOCAL
+    }
+
     fun fieldStamp(
         preference: SyncedPreference,
         settings: AppSettings,

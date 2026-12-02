@@ -288,6 +288,12 @@ dependencies {
     implementation("com.google.firebase:firebase-firestore")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
 
+    // Google Sign-In through Credential Manager — the API that replaced the
+    // deprecated GoogleSignInClient. googleid parses the ID token credential.
+    implementation("androidx.credentials:credentials:1.6.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.6.0")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.2.1")
+
     // Alibaba AOQ (AI over QUIC) native SDK, arm64-v8a / armeabi-v7a only.
     implementation(files("libs/AoqClientSdk-release.aar"))
 

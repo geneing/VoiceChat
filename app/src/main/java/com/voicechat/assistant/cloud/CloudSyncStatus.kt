@@ -66,6 +66,14 @@ object CloudSyncMessages {
             "package name and SHA-1 in the Firebase project, then download " +
             "google-services.json again. Cloud sync stays off until then."
 
+    const val NO_GOOGLE_ACCOUNT =
+        "No Google account is available on this device. Add one in Android Settings, " +
+            "then try again."
+
+    const val SIGN_IN_UNAVAILABLE =
+        "Google Sign-In is not available on this device. Check that Google Play services " +
+            "is installed and up to date."
+
     /** Firebase Auth `ApiException` codes that mean "the project or client is wrong", not "try again". */
     private const val ERROR_DEVELOPER_ERROR = 10
     private const val ERROR_INTERNAL_ERROR = 8
@@ -86,6 +94,29 @@ object CloudSyncMessages {
     fun forSyncError(detail: String?): String = when {
         detail.isNullOrBlank() -> "Cloud sync could not reach the server."
         else -> "Cloud sync could not reach the server. $detail"
+    }
+
+    const val RULES_NOT_PUBLISHED =
+        "The account is signed in, but Firestore refuses access. Publish the security " +
+            "rules for this project (Firestore → Rules, paste docs/firestore.rules), then " +
+            "sync again."
+
+    const val SIGN_IN_EXPIRED =
+        "Your Google sign-in is no longer valid. Sign out and sign in again."
+
+    /**
+     * Maps a Firestore failure code to a sentence and to whether a retry can help.
+     * `PERMISSION_DENIED` means the rules are not published; `UNAUTHENTICATED`
+     * means the token is gone. Neither is worth retrying in a loop.
+     */
+    data class SyncFailure(val message: String, val retryable: Boolean)
+
+    fun forFirestoreCode(codeName: String?, detail: String?): SyncFailure = when (codeName) {
+        "PERMISSION_DENIED" -> SyncFailure(RULES_NOT_PUBLISHED, retryable = false)
+        "UNAUTHENTICATED" -> SyncFailure(SIGN_IN_EXPIRED, retryable = false)
+        "INVALID_ARGUMENT", "NOT_FOUND", "FAILED_PRECONDITION" ->
+            SyncFailure(forSyncError(detail), retryable = false)
+        else -> SyncFailure(forSyncError(detail), retryable = true)
     }
 }
 

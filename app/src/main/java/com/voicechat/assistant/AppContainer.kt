@@ -1,14 +1,18 @@
 package com.voicechat.assistant
 
 import android.content.Context
+import android.os.Build
+import com.voicechat.assistant.cloud.CloudStateStore
 import com.voicechat.assistant.cloud.CloudSyncAvailability
+import com.voicechat.assistant.cloud.CloudSyncService
+import com.voicechat.assistant.cloud.OutboxStore
+import com.voicechat.assistant.cloud.SyncRecorder
 import com.voicechat.assistant.core.IssueReportStore
 import com.voicechat.assistant.data.attachments.AttachmentManager
 import com.voicechat.assistant.data.db.AppDatabase
 import com.voicechat.assistant.data.prefs.SettingsRepository
 import com.voicechat.assistant.data.repo.ChatRepository
 import com.voicechat.assistant.memory.MemoryStore
-import com.voicechat.assistant.tutor.TutorStore
 import com.voicechat.assistant.realtime.RealtimeTransport
 import com.voicechat.assistant.realtime.aoq.AoqTransport
 import com.voicechat.assistant.realtime.handoff.ReasoningClient
@@ -16,7 +20,11 @@ import com.voicechat.assistant.realtime.tools.ToolRegistry
 import com.voicechat.assistant.realtime.webrtc.WebRtcTransport
 import com.voicechat.assistant.realtime.ws.WebSocketTransport
 import com.voicechat.assistant.data.model.TransportKind
+import com.voicechat.assistant.tutor.ConversationMode
+import com.voicechat.assistant.tutor.TutorStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -25,38 +33,113 @@ class AppContainer(context: Context) {
 
     private val appContext = context.applicationContext
 
+    /** Long-lived scope for work that must outlive a screen (sync listeners, workers). */
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     val database: AppDatabase by lazy { AppDatabase.build(appContext) }
 
-    val chats: ChatRepository by lazy { ChatRepository(database) }
+    // Separate database instances also isolate every DAO query, deletion and memory tool.
+    val tutorDatabase: AppDatabase by lazy { AppDatabase.build(appContext, "spanish-tutor.db") }
 
     val settings: SettingsRepository by lazy { SettingsRepository(appContext) }
 
+    // ---- Cloud sync --------------------------------------------------------
+
     /** Whether this build can sync at all; answers without initialising Firebase. */
-    val cloudSync: CloudSyncAvailability by lazy { CloudSyncAvailability() }
+    val cloudSyncAvailability: CloudSyncAvailability by lazy { CloudSyncAvailability() }
+
+    /** Device identity, cursors and per-field settings clocks. */
+    val cloudState: CloudStateStore by lazy { CloudStateStore(appContext) }
+
+    /** The durable upload queue, in the assistant database (it is account-level). */
+    val outbox: OutboxStore by lazy { OutboxStore(database.syncOutboxDao()) }
+
+    val assistantRecorder: SyncRecorder by lazy {
+        SyncRecorder(
+            outbox = outbox,
+            state = cloudState,
+            mode = ConversationMode.ASSISTANT,
+            defaultDeviceName = ::deviceModelName,
+        )
+    }
+
+    val tutorRecorder: SyncRecorder by lazy {
+        SyncRecorder(
+            outbox = outbox,
+            state = cloudState,
+            mode = ConversationMode.SPANISH_TUTOR,
+            defaultDeviceName = ::deviceModelName,
+        )
+    }
+
+    val cloudSync: CloudSyncService by lazy {
+        CloudSyncService(
+            context = appContext,
+            availability = cloudSyncAvailability,
+            state = cloudState,
+            outbox = outbox,
+            databases = mapOf(
+                ConversationMode.ASSISTANT to database,
+                ConversationMode.SPANISH_TUTOR to tutorDatabase,
+            ),
+            settings = settings,
+            tutorStore = tutorProgress,
+            recorders = mapOf(
+                ConversationMode.ASSISTANT to assistantRecorder,
+                ConversationMode.SPANISH_TUTOR to tutorRecorder,
+            ),
+            defaultDeviceName = deviceModelName(),
+            scope = syncScope,
+        )
+    }
+
+    private fun deviceModelName(): String =
+        Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android device"
+
+    init {
+        // The settings repository owns the DataStore the sync layer stamps; attach
+        // the writer once so an edit is queued without the repository knowing what
+        // Firestore is.
+        settings.attachSync(assistantRecorder)
+    }
+
+    val chats: ChatRepository by lazy {
+        ChatRepository(database, sync = assistantRecorder)
+    }
 
     val attachments: AttachmentManager by lazy { AttachmentManager(appContext) }
 
     internal val issueReports: IssueReportStore by lazy { IssueReportStore(appContext) }
 
     /** Facts the assistant remembers between chats, stored in the same database. */
-    val memory: MemoryStore by lazy { MemoryStore(database.memoryDao()) }
+    val memory: MemoryStore by lazy {
+        MemoryStore(database.memoryDao(), sync = assistantRecorder)
+    }
 
-    // Separate database instances also isolate every DAO query, deletion and memory tool.
-    val tutorDatabase: AppDatabase by lazy { AppDatabase.build(appContext, "spanish-tutor.db") }
-    val tutorProgress: TutorStore by lazy { TutorStore(appContext) }
-    val tutorMemory: MemoryStore by lazy { MemoryStore(tutorDatabase.memoryDao()) }
+    val tutorProgress: TutorStore by lazy { TutorStore(appContext, tutorRecorder) }
+
+    val tutorMemory: MemoryStore by lazy {
+        MemoryStore(tutorDatabase.memoryDao(), sync = tutorRecorder)
+    }
+
     val tutorChats: ChatRepository by lazy {
-        ChatRepository(tutorDatabase) { message ->
-            try {
-                tutorProgress.record(message)
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                com.voicechat.assistant.core.AppLog.warn(
-                    com.voicechat.assistant.core.LogCategory.MEMORY, "Could not retain tutor dialog", error.message,
-                )
-            }
-        }
+        ChatRepository(
+            db = tutorDatabase,
+            onMessageSaved = { message ->
+                try {
+                    tutorProgress.record(message)
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    com.voicechat.assistant.core.AppLog.warn(
+                        com.voicechat.assistant.core.LogCategory.MEMORY,
+                        "Could not retain tutor dialog",
+                        error.message,
+                    )
+                }
+            },
+            sync = tutorRecorder,
+        )
     }
 
     private val apiClient: OkHttpClient by lazy {
