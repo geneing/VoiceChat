@@ -99,10 +99,12 @@ Secrets resolution (`app/build.gradle.kts`):
   file the build must still configure, assemble and test, and the app reports
   "cloud sync is not configured".
 - Firebase BoM 35.2.0, `firebase-auth`, `firebase-firestore`,
-  `androidx.work:work-runtime-ktx`. No `firebase-analytics` (private build, no
-  telemetry) and no `-ktx` shims (BoM 35.x has none; the main artifacts are
-  Kotlin-first). BoM 35.2.0 ships Kotlin 2.4 metadata while this project
-  compiles with Kotlin 2.2.20, so `app/build.gradle.kts` sets
+  `androidx.work:work-runtime-ktx`, and Google Sign-In through Credential Manager
+  (`androidx.credentials:credentials`, `credentials-play-services-auth`,
+  `com.google.android.libraries.identity.googleid`). No `firebase-analytics`
+  (private build, no telemetry) and no `-ktx` shims (BoM 35.x has none; the main
+  artifacts are Kotlin-first). BoM 35.2.0 ships Kotlin 2.4 metadata while this
+  project compiles with Kotlin 2.2.20, so `app/build.gradle.kts` sets
   `-Xskip-metadata-version-check`; remove the flag when Kotlin is bumped.
 - The JSON is for the debug variant only (this is a private build with no
   release signing). The release variant's `processReleaseGoogleServices` task
@@ -127,11 +129,15 @@ app/src/main/java/com/voicechat/assistant/
   memory/                    MemoryStore (CRUD, caps), MemoryExtractor (rules),
                              MemoryRanker (lexical scoring), MemoryPrompt (blocks,
                              tool JSON), MemoryGuard (sanitize, redact)
-  cloud/                     CloudSyncAvailability: three build-time states and
-                             user-facing messages; no Firebase types
-  sync/                      cloud sync engine, pure: SyncModel (paths, keys,
-                             stamps), MergeResolver + TombstonePolicy, SkewClock,
-                             SyncOutbox, SyncEngine (SyncRemote/SyncLocalSource),
+  cloud/                     Cloud sync against Firebase: CloudSyncAvailability,
+                             CloudSyncService (accounts, cycle, listeners),
+                             FirestoreSyncRemote, RoomSyncLocalSource,
+                             TutorProgressLocalSource, OutboxStore, CloudStateStore,
+                             SyncRecorder, GoogleSignIn (Credential Manager),
+                             SyncWorker + SyncPolicy, MemoryDedupe, FirestoreDocuments
+  sync/                      the pure engine: SyncModel (paths, keys, stamps),
+                             MergeResolver + TombstonePolicy, SkewClock,
+                             SyncOutbox + OutboxGateway, SyncEngine,
                              SyncPayloads + SyncMapper, SettingsSync
   realtime/
     SessionConfig.kt         endpoint + config snapshot
@@ -527,53 +533,64 @@ silently never firing.
   requires actual voice evidence; never infer it from text/ASR alone. Automatic
   personal-fact extraction is skipped for fictional tutor practice sentences.
 
-## Cloud sync (phase 1)
+## Cloud sync (phase 2 shipped)
 
-Phase 1 is groundwork, committed on `feature/cloud_sync`; sign-in, Firestore and
-the UI are phase 2/3. The full contract — account model, document layout, merge
-rule, clock skew, tombstones, outbox, scheduling, security rules and the risks
-found in the existing code — is `docs/cloud-sync.md`. Read it before touching
-anything here. Summary:
+The full contract — account model, document layout, merge rule, clock skew,
+tombstones, outbox, scheduling, failure mapping, security rules and what phase 2
+changed — is `docs/cloud-sync.md`. Read it before touching anything here. A
+signed-out or unconfigured build must behave exactly like the app before the
+feature existed: no Firestore traffic, no required setup, no crash.
 
-- **Backend.** Firebase Authentication with Google Sign-In and Cloud Firestore,
-  one UID per person, named devices inside the account. Modes are path segments,
-  never accounts: `users/{uid}/modes/{assistant|spanish_tutor}/…`.
+- **Backend.** Firebase Authentication with Google Sign-In (Credential Manager,
+  never the deprecated `GoogleSignInClient`) and Cloud Firestore. One UID per
+  person, named devices inside the account, modes as path segments:
+  `users/{uid}/modes/{assistant|spanish_tutor}/…`. The tutor keeps its own
+  collections; nothing crosses modes.
 - **Availability is decided at build time, never by probing Firebase.**
   `CloudSyncAvailability` (`cloud/`) answers `NOT_CONFIGURED` (no
   `secrets/google-services.json`), `SIGN_IN_NOT_REGISTERED` (project exists but
-  the JSON has no Android OAuth client *and* web client for the running package,
-  so sign-in cannot complete) or `SIGNED_OUT` (ready). All user-facing text comes
-  from `CloudSyncMessages`; a raw `ApiException` never reaches the UI. None of
-  the states may crash or fail the build.
-- **The engine is pure** and in `sync/`: it knows `SyncRecord`s with a JSON body,
-  not Firebase types. `SyncRemote`/`SyncLocalSource` are the seams phase 2
-  implements (Firestore and Room). `MergeResolver` is the merge rule,
-  `SyncOutbox` the coalescing queue, `SkewClock` the drift correction,
-  `TombstonePolicy` the retention rule, `SyncMapper`/`SettingsSync` the
-  row ↔ document mapping.
-- **Schema (Room v3).** `ChatEntity`, `MessageEntity` and `MemoryFactEntity` carry
-  `deleted` and `updatedBy`; `messages` gained `updatedAt`. The SQL lives in
-  `SyncMigrations.V2_TO_V3`, executed by `MIGRATION_2_3` on **both**
-  `voicechat.db` and `spanish-tutor.db`. The `@ColumnInfo(defaultValue = ...)`
-  annotations must match that SQL exactly: SQLite needs a default to add a
-  NOT NULL column and Room compares the migrated default with the entity's.
-  Never bump the version without adding the migration here.
+  the running package has no Android OAuth client *and* web client) or the
+  signed-in states. Settings → Back up & sync shows all of them; every
+  user-facing string comes from `CloudSyncMessages`, so a raw
+  `ApiException`/`GetCredentialException` never reaches the UI.
+- **The engine stays pure** in `sync/` and is fed by `cloud/`: `SyncRemote`/
+  `SyncLocalSource` are implemented by `FirestoreSyncRemote` and
+  `RoomSyncLocalSource`; the outbox is the Room table behind `OutboxGateway`.
+  `MergeResolver` is the merge rule, `SkewClock` the drift correction,
+  `TombstonePolicy` the retention rule, `SyncMapper`/`SettingsSync` the mapping.
+- **One cycle at a time**, pull then flush: settings, tutor progress, then
+  chats → messages → memory for both modes, watermarked by `serverUpdatedAt`;
+  then the outbox uploads (each write is a transaction that re-applies the merge);
+  then witnessed tombstones are purged. Firestore listeners reuse
+  `SyncEngine.apply`, so a live change behaves exactly like a catch-up pull.
+- **Triggers:** app start, foreground (`ON_START`, throttled to 5 minutes),
+  network available, a debounced one-shot `SyncWorker` when something is queued,
+  and a 6-hour periodic worker with exponential backoff. An offline write lands in
+  the outbox table, so it survives process death; a failed flush keeps the entry.
+- **Schema (Room v4).** v3 added `deleted`/`updatedBy` and `messages.updatedAt`
+  (`MIGRATION_2_3`); v4 added `sync_outbox` (`MIGRATION_3_4`). Both databases run
+  the same migrations. The `@ColumnInfo(defaultValue = ...)` annotations must
+  match the SQL exactly. Never bump the version without a migration here.
 - **Deletes are tombstones.** A delete is a row with `deleted = 1`, never a
-  `DELETE`, and every user-facing query filters `deleted = 0`. Tombstones are
-  purged only when every device registered before the delete has synced since,
-  or after 90 days.
+  `DELETE`; `deleteChat` also tombstones the messages. Every user-facing query
+  filters `deleted = 0` (`ChatQueries`/`MessageQueries`/`MemoryQueries`, asserted
+  by `DaoSqlTest`); the sync adapters use the unfiltered `findRow`/tombstone
+  variants. Tombstones are purged only when every device registered before the
+  delete has synced since, or after 90 days.
+- **Conflicts:** newest `updatedAt` wins, a tombstone beats an equal or older
+  edit, a pending local change wins a tie on a pull, and the device id is the
+  final tie-break. A pending change that loses is removed **and reported**
+  (`supersededLocal` + a `SYNC` log), never dropped silently. Memory facts with a
+  duplicate `(kind, subject)` are resolved by `MemoryDedupe` before the unique
+  index can reject them.
+- **Failure mapping:** `PERMISSION_DENIED` says the security rules are not
+  published (and is not retried); `UNAUTHENTICATED` asks for a fresh sign-in;
+  network errors retry with backoff. The worker never spins on a permanent error.
 - **Not synced, on purpose.** Attachments and images (device-private paths), the
   API key and every other secret, the transport choice (a device capability),
-  debug toggles, lifetime usage totals, logs and issue reports. Chat text, memory
-  facts (both modes), the tutor learning record, preferences and prompts do sync.
-- **Phase 2 must**, before sync is enabled: turn `ChatRepository.deleteChat` and
-  `deleteMessage` into soft deletes and filter every read; stamp `updatedAt` and
-  `updatedBy` on message create/update including the final streaming update;
-  dedupe pulled memory facts by `(kind, subject)` because the table has a unique
-  index on it; persist the outbox (`sync_outbox`) and the per-field settings
-  stamps; add the Firestore/Room adapters, the pull watermarks and the WorkManager
-  scheduling. See §10 of the design document, it lists each risk with its call
-  sites.
+  debug toggles, lifetime usage totals, logs and issue reports, and in-flight
+  streaming messages. Chat text, memory facts (both modes), the tutor learning
+  record, preferences and prompts do sync.
 
 ## Device memory
 
@@ -885,7 +902,9 @@ $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
   server has reported usage. The top-bar dot is green when audio is received,
   blue while VAD detects the user speaking, amber when connected but silent,
   and gray when disconnected.
-- Settings: connection (transport, model, voice, workspace host, API key),
+- Settings: back up & sync (sign in, account, this device's name, last sync,
+  pending uploads, sign out), connection (transport, model, voice, workspace host,
+  API key),
   conversation (system prompt + presets, preferred language, VAD, on-device
   voice gate + trigger, transcription, client tools + native search),
   memory (remember between chats, use in typed turns, manage/erase), deep
@@ -926,13 +945,22 @@ during a flush, cap), `sync/SkewClockTest`, `sync/TombstonePolicyTest` (presence
 witnesses, backstop, devices registered after the delete), `sync/SyncMapperTest`
 (row ↔ document round trips, attachments and usage counters stay local, empty
 tombstone body), `sync/SettingsSyncTest` (allowlist, no secret, per-field merge,
-unreadable value), `sync/SyncEngineTest` (parent-first flush, stop on failure,
-pull applies/supersedes tombstones, purge), `sync/SyncModelTest` (paths and key
-validation), `cloud/CloudSyncAvailabilityTest` (the three build states and the
-error-text mapping) and `data/db/SyncMigrationSqlTest` (the migration SQL matches
-the entities; no drops, no deletes, no table rewrite). The migration test is the
-substitute for an instrumentation test: `app/schemas/` is git-ignored, so the SQL
-list is the artifact under test.
+unreadable value, server-side field tie-break), `sync/SyncEngineTest`
+(parent-first flush, stop on failure, pull applies/supersedes tombstones, purge,
+`apply` for listeners), `sync/SyncModelTest` (paths and key validation),
+`cloud/CloudSyncAvailabilityTest` (the three build states, credential failure
+text, permission-denied/unauthenticated mapping), `cloud/OutboxMappingTest` (the
+outbox table round trip, tombstones without a body, unreadable rows dropped),
+`cloud/CloudStateCodecTest` (device id/cursors/stamps survive and corrupt values
+degrade to a full pull), `cloud/MemoryDedupeTest` (`(kind, subject)` duplicates
+keep the newer row and delete the loser), `cloud/SyncSchedulingTest` (start,
+foreground throttle, network, worker outcome mapping, signed-out empty plan),
+`cloud/FirestoreDocumentsTest` (JSON ↔ Firestore types) and
+`data/db/SyncMigrationSqlTest` + `data/db/DaoSqlTest` (the migration SQL matches
+the entities, and every user-facing query filters `deleted = 0`; no `DELETE FROM`
+outside the tombstone purge). The migration tests are the substitute for an
+instrumentation test: `app/schemas/` is git-ignored, so the SQL lists are the
+artifact under test.
 
 UI tests are not required; verify screens on the emulator with `adb` screenshots.
 
@@ -956,13 +984,15 @@ UI tests are not required; verify screens on the emulator with `adb` screenshots
   next step, not a per-turn one.
 - Voice turns get the session block and `recall_memory`, not a per-turn memory
   block: the server transcribes them, so the app cannot extend the user item.
-- Cloud sync phase 1 only: the engine, schema and build wiring exist, but no
-  account UI, no Firestore adapter and no scheduled work yet. Attachments and
-  secrets never sync. Google Sign-In needs a SHA-1 registered in the Firebase
-  console; until then the app reports `SIGN_IN_NOT_REGISTERED` instead of failing
-  a sign-in attempt.
+- Cloud sync (phase 2) is opt-in per device: signed out, the app is exactly what it
+  was. Attachments and secrets never sync; Google Sign-In needs a SHA-1 registered
+  in the Firebase console, and the Firestore database needs `docs/firestore.rules`
+  published (the console default denies everything and the app says so). A real
+  two-device round trip has not been verified from this build environment: it needs
+  an interactive Google account.
 - `memory_facts.kind:subject` is unique locally, so two devices can create the
-  same fact under two ids; the pull must dedupe before inserting (design §10).
+  same fact under two ids; `MemoryDedupe` resolves it on a pull by keeping the
+  newer row and deleting the loser on both sides.
 - The tutor learning record syncs as one blob, so concurrent lessons on two
   devices lose one summary rewrite.
 - No release signing, by design.
