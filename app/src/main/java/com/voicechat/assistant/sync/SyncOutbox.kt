@@ -97,15 +97,23 @@ class SyncOutbox(
         if (existing.op == OutboxOp.DELETE && entry.op == OutboxOp.UPSERT) {
             return EnqueueResult.KEPT_TOMBSTONE
         }
-        if (entry.updatedAt <= existing.updatedAt) {
-            // Same millisecond: a delete is the stronger intent, nothing else replaces.
-            return if (entry.updatedAt == existing.updatedAt &&
-                entry.op == OutboxOp.DELETE && existing.op == OutboxOp.UPSERT
-            ) {
-                entries[entry.key] = entry
-                EnqueueResult.REPLACED
-            } else {
-                EnqueueResult.IGNORED_STALE
+        if (entry.updatedAt < existing.updatedAt) {
+            return EnqueueResult.IGNORED_STALE
+        }
+        if (entry.updatedAt == existing.updatedAt) {
+            // Same millisecond: a delete is the stronger intent, and between two
+            // edits the greater device id is the winner, so both devices keep the
+            // same version (and the ack can tell them apart).
+            return when {
+                entry.op == OutboxOp.DELETE && existing.op == OutboxOp.UPSERT -> {
+                    entries[entry.key] = entry
+                    EnqueueResult.REPLACED
+                }
+                entry.updatedBy > existing.updatedBy -> {
+                    entries[entry.key] = entry
+                    EnqueueResult.REPLACED
+                }
+                else -> EnqueueResult.IGNORED_STALE
             }
         }
         entries[entry.key] = entry
@@ -126,7 +134,11 @@ class SyncOutbox(
      */
     fun acknowledge(sent: OutboxEntry): AckResult {
         val current = entries[sent.key] ?: return AckResult.MISSING
-        val same = current.updatedAt == sent.updatedAt && current.op == sent.op
+        // The device id is part of the version: two devices can write the same
+        // millisecond with the same op, and acking one must not remove the other.
+        val same = current.updatedAt == sent.updatedAt &&
+            current.op == sent.op &&
+            current.updatedBy == sent.updatedBy
         if (!same) return AckResult.KEPT_NEWER
         entries.remove(sent.key)
         return AckResult.FLUSHED
@@ -135,7 +147,12 @@ class SyncOutbox(
     /** Records a failed attempt without touching a newer version of the same record. */
     fun markFailed(sent: OutboxEntry, error: String?) {
         val current = entries[sent.key] ?: return
-        if (current.updatedAt != sent.updatedAt || current.op != sent.op) return
+        if (current.updatedAt != sent.updatedAt ||
+            current.op != sent.op ||
+            current.updatedBy != sent.updatedBy
+        ) {
+            return
+        }
         entries[sent.key] = current.copy(attempts = current.attempts + 1, lastError = error)
     }
 

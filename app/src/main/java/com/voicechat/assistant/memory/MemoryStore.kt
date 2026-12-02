@@ -181,13 +181,10 @@ class MemoryStore(
     }
 
     private suspend fun enforceCap(at: VersionStamp) {
-        val count = dao.count()
-        if (count <= MAX_FACTS) return
-        val excess = count - MAX_FACTS
-        val evicted = dao.updatedAfter(0L, Int.MAX_VALUE)
-            .filter { !it.pinned }
-            .sortedWith(compareBy({ it.lastUsedAt }, { it.useCount }, { it.updatedAt }))
-            .take(excess)
+        // Counts live facts only (the DAO query filters deleted = 0).
+        val live = dao.count()
+        if (live <= MAX_FACTS) return
+        val evicted = MemoryEviction.choose(dao.updatedAfter(0L, Int.MAX_VALUE), live - MAX_FACTS)
         evicted.forEach { row ->
             dao.tombstone(row.id, at.updatedAt, at.updatedBy)
             sync?.memoryFactDeleted(row.id, at)

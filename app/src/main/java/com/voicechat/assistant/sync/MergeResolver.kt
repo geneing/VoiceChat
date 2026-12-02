@@ -77,11 +77,15 @@ object MergeResolver {
         if (r.deleted) {
             if (l.deleted) {
                 // Two tombstones: keep the newer one so the retention window is
-                // measured from the latest delete, not the first one.
-                return if (r.updatedAt > l.updatedAt || (r.updatedAt == l.updatedAt && isNewerByDevice(r, l))) {
-                    MergeDecision(MergeWinner.REMOTE, MergeReason.REMOTE_TOMBSTONE, localPending)
-                } else {
-                    MergeDecision(MergeWinner.NONE, MergeReason.IDENTICAL)
+                // measured from the latest delete, not the first one. A newer
+                // local tombstone is returned as LOCAL, not "nothing to do", so
+                // the delete is still uploaded and the window moves.
+                return when {
+                    r.updatedAt > l.updatedAt || (r.updatedAt == l.updatedAt && isNewerByDevice(r, l)) ->
+                        MergeDecision(MergeWinner.REMOTE, MergeReason.REMOTE_TOMBSTONE, localPending)
+                    localPending && l.updatedAt > r.updatedAt ->
+                        MergeDecision(MergeWinner.LOCAL, MergeReason.LOCAL_TOMBSTONE)
+                    else -> MergeDecision(MergeWinner.NONE, MergeReason.IDENTICAL)
                 }
             }
             return when {

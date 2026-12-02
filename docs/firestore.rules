@@ -9,6 +9,11 @@ rules_version = '2';
 // only touch their own subtree, and every document must look like the schema in
 // §3 of the design so a client bug cannot store garbage or megabytes.
 //
+// A tombstone is metadata only: the client writes `deleted: true` with the
+// version fields and nothing else, so the validators accept that shape and the
+// delete rule lets the retention purge remove it. Hard-deleting a live document
+// is not allowed from a client.
+//
 // Device authentication is not modelled: every device is the same Firebase
 // account, so `updatedBy` is a client-supplied device id and cannot be verified
 // here. It is only a tie-break, never a permission.
@@ -33,6 +38,11 @@ service cloud.firestore {
         && request.resource.data.deleted is bool;
     }
 
+    // A delete is the metadata only; no live field is required or expected.
+    function isTombstone() {
+      return request.resource.data.deleted == true;
+    }
+
     function idMatchesDocId() {
       return request.resource.data.id == request.resource.id;
     }
@@ -43,31 +53,34 @@ service cloud.firestore {
 
     function validChat() {
       return hasSyncMetadata() && idMatchesDocId()
-        && short(request.resource.data.title, 500)
-        && short(request.resource.data.preview, 500)
-        && request.resource.data.createdAt is int;
+        && (isTombstone() || (
+             short(request.resource.data.title, 500)
+             && short(request.resource.data.preview, 500)
+             && request.resource.data.createdAt is int));
     }
 
     function validMessage() {
       return hasSyncMetadata() && idMatchesDocId()
-        && short(request.resource.data.chatId, 64)
-        && short(request.resource.data.role, 16)
-        && short(request.resource.data.kind, 16)
-        && short(request.resource.data.text, 20000)
-        && request.resource.data.createdAt is int;
+        && (isTombstone() || (
+             short(request.resource.data.chatId, 64)
+             && short(request.resource.data.role, 16)
+             && short(request.resource.data.kind, 16)
+             && short(request.resource.data.text, 20000)
+             && request.resource.data.createdAt is int));
     }
 
     function validMemoryFact() {
       return hasSyncMetadata() && idMatchesDocId()
-        && short(request.resource.data.kind, 32)
-        && short(request.resource.data.subject, 300)
-        && short(request.resource.data.text, 1000)
-        && short(request.resource.data.keywords, 2000);
+        && (isTombstone() || (
+             short(request.resource.data.kind, 32)
+             && short(request.resource.data.subject, 300)
+             && short(request.resource.data.text, 1000)
+             && short(request.resource.data.keywords, 2000)));
     }
 
     function validProgress() {
       return hasSyncMetadata()
-        && short(request.resource.data.progressJson, 200000);
+        && (isTombstone() || short(request.resource.data.progressJson, 200000));
     }
 
     function validSettings() {
@@ -76,16 +89,24 @@ service cloud.firestore {
         && request.resource.data.updatedAt is int;
     }
 
-    // Profile and device registry: each device may add or refresh only its own
-    // entry, and nobody may delete the account document from a client.
+    // Profile and device registry. The code writes createdAt, lastSeenAt,
+    // devices and — when the account has them — email and displayName; the rule
+    // must not require a field the client may legitimately omit, or the first
+    // call of every cycle is denied.
     match /users/{uid} {
       allow get, list: if ownsUser(uid);
       allow create: if ownsUser(uid)
-        && request.resource.data.keys().hasAll(['email', 'createdAt', 'devices']);
+        && request.resource.data.keys().hasAll(['createdAt', 'devices'])
+        && request.resource.data.devices is map
+        && request.resource.data.createdAt is int;
       allow update: if ownsUser(uid)
         && request.resource.data.devices is map
-        && request.resource.data.email == resource.data.email
-        && request.resource.data.createdAt == resource.data.createdAt;
+        && request.resource.data.createdAt == resource.data.createdAt
+        // A metadata-only client must not blank the account's identity.
+        && (!('email' in request.resource.data)
+             || request.resource.data.email == resource.data.get('email', request.resource.data.email))
+        && (!('displayName' in request.resource.data)
+             || request.resource.data.displayName == resource.data.get('displayName', request.resource.data.displayName));
       allow delete: if false;
     }
 
@@ -98,25 +119,26 @@ service cloud.firestore {
     match /users/{uid}/modes/{mode}/chats/{chatId} {
       allow read: if ownsUser(uid);
       allow write: if ownsUser(uid) && validChat();
-      allow delete: if false;   // only tombstones, never a hard delete from a client
+      // Retention: only a tombstone may be removed, never a live chat.
+      allow delete: if ownsUser(uid) && resource.data.deleted == true;
     }
 
     match /users/{uid}/modes/{mode}/messages/{messageId} {
       allow read: if ownsUser(uid);
       allow write: if ownsUser(uid) && validMessage();
-      allow delete: if false;
+      allow delete: if ownsUser(uid) && resource.data.deleted == true;
     }
 
     match /users/{uid}/modes/{mode}/memory/{factId} {
       allow read: if ownsUser(uid);
       allow write: if ownsUser(uid) && validMemoryFact();
-      allow delete: if false;
+      allow delete: if ownsUser(uid) && resource.data.deleted == true;
     }
 
     match /users/{uid}/modes/{mode}/tutor_progress/{docId} {
       allow read: if ownsUser(uid);
       allow write: if ownsUser(uid) && validProgress();
-      allow delete: if false;
+      allow delete: if ownsUser(uid) && resource.data.deleted == true;
     }
 
     // Everything else, including any path that tries to escape the user subtree.

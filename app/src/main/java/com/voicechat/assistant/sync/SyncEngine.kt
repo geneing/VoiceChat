@@ -59,6 +59,19 @@ interface SyncLocalSource {
         limit: Int,
     ): List<SyncRecord>
 
+    /**
+     * Local rows whose client `updatedAt` is after [since], oldest first.
+     *
+     * The default implementation filters a page of [list], which is only right
+     * for small fakes: the Room source overrides it with the tombstone query, so
+     * a purge cannot be starved by a page of live rows.
+     */
+    suspend fun tombstones(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        limit: Int,
+    ): List<SyncRecord> = list(collection, mode, since = 0L, limit = limit).filter { it.deleted }
+
     suspend fun purge(key: SyncKey)
 }
 
@@ -66,6 +79,8 @@ data class FlushReport(
     val attempted: Int = 0,
     val written: Int = 0,
     val keptNewer: Int = 0,
+    /** Entries the server will never accept; they stay queued with an attempt counted. */
+    val skipped: Int = 0,
     val failed: Int = 0,
     val stoppedEarly: Boolean = false,
     val lastError: String? = null,
@@ -81,7 +96,12 @@ data class PullReport(
     val nextWatermark: Long? = null,
 )
 
-data class PurgeReport(val purged: Int = 0, val failed: Int = 0)
+data class PurgeReport(
+    val purged: Int = 0,
+    val failed: Int = 0,
+    /** True when the device list could not be read and the purge was abandoned. */
+    val skipped: Boolean = false,
+)
 
 /**
  * Push and pull, without knowing what Firebase is.
@@ -123,12 +143,24 @@ class SyncEngine(
                 throw cancelled
             } catch (error: SyncRemoteException) {
                 outbox.markFailed(entry, error.message)
-                report = report.copy(
-                    failed = report.failed + 1,
-                    stoppedEarly = true,
-                    lastError = error.message,
-                )
-                break
+                if (error.retryable) {
+                    // The network is gone: stop hammering it, the entry stays queued.
+                    report = report.copy(
+                        failed = report.failed + 1,
+                        stoppedEarly = true,
+                        lastError = error.message,
+                    )
+                    break
+                } else {
+                    // The server will never take this document (too long, invalid
+                    // path, unreadable payload). Skip it and count it so it cannot
+                    // block every later change behind it.
+                    report = report.copy(
+                        skipped = report.skipped + 1,
+                        lastError = error.message,
+                    )
+                    continue
+                }
             }
             clock.observe(serverTime)
             when (outbox.acknowledge(entry)) {
@@ -203,17 +235,24 @@ class SyncEngine(
     }
 
     /**
-     * Removes tombstones the account has finished with. [devices] is the account's
-     * device list as of the last pull; an empty list purges everything past
-     * [TombstonePolicy.retainMs] only.
+     * Removes tombstones the account has finished with.
+     *
+     * [devices] is the account's device list as read at the start of the cycle.
+     * `null` means the list could not be read, and the purge is then abandoned:
+     * an empty list is a single-device account and may purge, an unknown list may
+     * be hiding an offline device that would re-upload the deleted rows.
+     *
+     * It asks for tombstones only ([SyncLocalSource.tombstones]), never for "the
+     * oldest N rows", which are usually live and would make this a no-op.
      */
     suspend fun purgeTombstones(
         collection: SyncCollection,
         mode: ConversationMode? = null,
-        devices: List<DevicePresence>,
+        devices: List<DevicePresence>?,
         limit: Int = DEFAULT_BATCH,
     ): PurgeReport {
-        val tombstones = local.list(collection, mode, since = 0L, limit = limit)
+        if (devices == null) return PurgeReport(skipped = true)
+        val tombstones = local.tombstones(collection, mode, limit)
             .filter { it.deleted && tombstonePolicy.shouldPurge(it.stamp, devices, now()) }
         var report = PurgeReport()
         for (tombstone in tombstones) {

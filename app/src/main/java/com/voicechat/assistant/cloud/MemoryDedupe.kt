@@ -48,7 +48,9 @@ object MemoryDedupe {
             return Decision(
                 writeIncoming = true,
                 deleteLocalId = twin.id,
-                deleteRemoteId = if (twin.updatedBy.isBlank()) null else twin.id,
+                // Always queue the delete: the seed uploads pre-sync rows too, so
+                // a blank updatedBy does not mean "never on the server".
+                deleteRemoteId = twin.id,
             )
         }
 
@@ -61,8 +63,7 @@ object MemoryDedupe {
             Decision(
                 writeIncoming = true,
                 deleteLocalId = twin.id,
-                // A twin that never reached the server has no document to delete.
-                deleteRemoteId = twin.id.takeIf { twin.updatedBy.isNotBlank() },
+                deleteRemoteId = twin.id,
             )
         } else {
             Decision(writeIncoming = false, deleteRemoteId = incoming.key.recordId)

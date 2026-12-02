@@ -5,6 +5,8 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -34,8 +36,19 @@ interface ChatDao {
     @Query(ChatQueries.COUNT_LIVE)
     suspend fun count(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    /**
+     * Never `@Insert(REPLACE)`: REPLACE deletes the row first, and the messages
+     * cascade on that delete. Re-writing a pulled chat used to erase its history.
+     */
+    @Upsert
     suspend fun upsert(chat: ChatEntity)
+
+    /** Updates an existing row without touching its children; 0 when it is new. */
+    @Update
+    suspend fun update(chat: ChatEntity): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(chat: ChatEntity): Long
 
     @Query(ChatQueries.RENAME_LIVE)
     suspend fun rename(id: String, title: String, updatedAt: Long, updatedBy: String)
@@ -79,7 +92,7 @@ interface MessageDao {
     @Query(MessageQueries.IDS_FOR_CHAT)
     suspend fun idsForChat(chatId: String): List<String>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(message: MessageEntity)
 
     @Query(MessageQueries.TOMBSTONE)
@@ -134,7 +147,12 @@ interface MemoryDao {
     @Query(MemoryQueries.COUNT_LIVE)
     suspend fun count(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    /**
+     * `@Upsert`, not REPLACE: REPLACE would satisfy the unique `(kind, subject)`
+     * index by deleting the other row, silently losing a fact the pull dedupe was
+     * supposed to resolve.
+     */
+    @Upsert
     suspend fun upsert(fact: MemoryFactEntity)
 
     @Query(MemoryQueries.EDIT_LIVE)

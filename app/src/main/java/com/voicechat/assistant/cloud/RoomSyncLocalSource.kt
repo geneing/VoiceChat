@@ -56,7 +56,13 @@ class RoomSyncLocalSource(
 
     private suspend fun writeChat(record: SyncRecord) {
         val local = db.chatDao().findRow(record.key.recordId)
-        db.chatDao().upsert(SyncMapper.chatEntity(record, local))
+        val entity = SyncMapper.chatEntity(record, local)
+        // Update a pulled chat in place: an upsert that replaces the row would
+        // cascade-delete its messages, which are far behind the message watermark
+        // and would never come back.
+        if (db.chatDao().update(entity) == 0) {
+            db.chatDao().insert(entity)
+        }
         if (record.deleted) {
             // A deleted chat's messages are gone for good; keeping them would let a
             // later message pull re-create a history nobody can open.
@@ -67,10 +73,17 @@ class RoomSyncLocalSource(
     private suspend fun writeMessage(record: SyncRecord) {
         val local = db.messageDao().findRow(record.key.recordId)
         val chatId = SyncMapper.messageEntity(record, local).chatId
-        if (db.chatDao().findRow(chatId) == null) {
+        val parent = db.chatDao().findRow(chatId)
+        if (parent == null) {
             // The parent chat has not been pulled yet (or was purged). Skipping is
             // safe: the chat is pulled before messages in the same cycle.
             AppLog.debug(LogCategory.SYNC, "Skipped a message without its chat", record.key.recordId)
+            return
+        }
+        if (parent.deleted) {
+            // A live message under a tombstoned chat would resurrect history the
+            // user deleted; drop it (the remote copy is tombstoned separately).
+            AppLog.debug(LogCategory.SYNC, "Skipped a message under a deleted chat", record.key.recordId)
             return
         }
         db.messageDao().upsert(SyncMapper.messageEntity(record, local))
@@ -106,6 +119,24 @@ class RoomSyncLocalSource(
             .map { SyncMapper.message(this.mode, it) }
 
         SyncCollection.MEMORY -> db.memoryDao().updatedAfter(since, limit)
+            .map { SyncMapper.memoryFact(this.mode, it) }
+
+        else -> emptyList()
+    }
+
+    /** The purge asks for tombstones, so a page of live rows cannot starve it. */
+    override suspend fun tombstones(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        limit: Int,
+    ): List<SyncRecord> = when (collection) {
+        SyncCollection.CHATS -> db.chatDao().tombstones(limit)
+            .map { SyncMapper.chat(this.mode, it) }
+
+        SyncCollection.MESSAGES -> db.messageDao().tombstones(limit)
+            .map { SyncMapper.message(this.mode, it) }
+
+        SyncCollection.MEMORY -> db.memoryDao().tombstones(limit)
             .map { SyncMapper.memoryFact(this.mode, it) }
 
         else -> emptyList()
@@ -153,6 +184,18 @@ class CompositeSyncLocalSource(
         SyncCollection.TUTOR_PROGRESS -> progress.list(collection, mode, since, limit)
         else -> byMode[mode ?: ConversationMode.ASSISTANT]
             ?.list(collection, mode, since, limit)
+            .orEmpty()
+    }
+
+    override suspend fun tombstones(
+        collection: SyncCollection,
+        mode: ConversationMode?,
+        limit: Int,
+    ): List<SyncRecord> = when (collection) {
+        SyncCollection.SETTINGS -> emptyList()
+        SyncCollection.TUTOR_PROGRESS -> progress.tombstones(collection, mode, limit)
+        else -> byMode[mode ?: ConversationMode.ASSISTANT]
+            ?.tombstones(collection, mode, limit)
             .orEmpty()
     }
 
