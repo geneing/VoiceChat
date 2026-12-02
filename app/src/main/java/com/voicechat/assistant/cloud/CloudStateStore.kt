@@ -34,8 +34,8 @@ data class CloudState(
     /** Per-field settings clocks, so an offline edit is not overwritten by an older remote one. */
     val settingsStamps: Map<String, PreferenceValue> = emptyMap(),
     val lastSyncAt: Long = 0L,
-    /** How far each account has been seeded, keyed by uid. */
-    val seededCursors: Map<String, SeedCursor> = emptyMap(),
+    /** How far each account has been seeded, keyed by uid; each account has one position per collection. */
+    val seededCursors: Map<String, SeedCursors> = emptyMap(),
 )
 
 /**
@@ -55,6 +55,10 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         val settingsStampsKey = stringPreferencesKey("settings_stamps")
         val lastSyncKey = stringPreferencesKey("last_sync_at")
         val seededCursorsKey = stringPreferencesKey("seeded_cursors")
+
+        /** Retired single-position cursor; read once to seed the per-collection ones. */
+        val legacySeededUidKey = stringPreferencesKey("seeded_uid")
+        val legacySeededUntilKey = stringPreferencesKey("seeded_until")
         val lastUidKey = stringPreferencesKey("last_uid")
     }
 
@@ -118,13 +122,25 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
     }
 
     /**
-     * How far this device's data has been seeded into [uid]. Per account, so
-     * switching back to a previous account resumes instead of re-uploading the
-     * whole library. An unknown uid starts at [SeedCursor.START].
+     * How far this device's data has been seeded into [uid], one position per
+     * collection. Per account, so switching back to a previous account resumes
+     * instead of re-uploading the whole library.
+     *
+     * A build that stored the retired single position (`seeded_uid`/
+     * `seeded_until`) is migrated on read: its value described the whole library,
+     * so every collection starts from it instead of walking from zero again.
      */
-    suspend fun seedCursor(uid: String): SeedCursor = data.data.first()
-        .let { CloudStateCodec.decodeSeedCursors(it[seededCursorsKey])[uid] }
-        ?: SeedCursor.START
+    suspend fun seedCursors(uid: String): SeedCursors {
+        val prefs = data.data.first()
+        CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey])[uid]?.let { return it }
+        val legacyUid = prefs[legacySeededUidKey].orEmpty()
+        val legacyUntil = prefs[legacySeededUntilKey]?.toLongOrNull() ?: 0L
+        return if (legacyUid == uid && legacyUntil > 0L) {
+            SeedCursors.allAt(SeedCursor(legacyUntil, ""))
+        } else {
+            SeedCursors.EMPTY
+        }
+    }
 
     /** The last account this device used, so a different one can be confirmed first. */
     suspend fun lastUid(): String = data.data.first()[lastUidKey].orEmpty()
@@ -133,11 +149,14 @@ class CloudStateStore internal constructor(private val data: DataStore<Preferenc
         data.edit { it[lastUidKey] = uid }
     }
 
-    suspend fun markSeeded(uid: String, cursor: SeedCursor) {
+    suspend fun markSeeded(uid: String, cursors: SeedCursors) {
         data.edit { prefs ->
-            val cursors = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]).toMutableMap()
-            cursors[uid] = cursor
-            prefs[seededCursorsKey] = CloudStateCodec.encodeSeedCursors(cursors)
+            val all = CloudStateCodec.decodeSeedCursors(prefs[seededCursorsKey]).toMutableMap()
+            all[uid] = cursors
+            prefs[seededCursorsKey] = CloudStateCodec.encodeSeedCursors(all)
+            // The retired pair is superseded once the per-collection cursors exist.
+            prefs.remove(legacySeededUidKey)
+            prefs.remove(legacySeededUntilKey)
         }
     }
 
@@ -191,17 +210,17 @@ object CloudStateCodec {
 
     private fun mapSerializer() = MapSerializer(String.serializer(), Long.serializer())
 
-    fun encodeSeedCursors(values: Map<String, SeedCursor>): String =
+    fun encodeSeedCursors(values: Map<String, SeedCursors>): String =
         json.encodeToString(seedCursorSerializer(), values)
 
-    fun decodeSeedCursors(text: String?): Map<String, SeedCursor> {
+    fun decodeSeedCursors(text: String?): Map<String, SeedCursors> {
         if (text.isNullOrBlank()) return emptyMap()
         return runCatching {
             json.decodeFromString(seedCursorSerializer(), text).filterKeys { it.isNotBlank() }
         }.getOrDefault(emptyMap())
     }
 
-    private fun seedCursorSerializer() = MapSerializer(String.serializer(), SeedCursor.serializer())
+    private fun seedCursorSerializer() = MapSerializer(String.serializer(), SeedCursors.serializer())
 
     private fun stampSerializer() = MapSerializer(String.serializer(), PreferenceValue.serializer())
 }

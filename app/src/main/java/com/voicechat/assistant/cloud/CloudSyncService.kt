@@ -509,7 +509,7 @@ class CloudSyncService(
      * being left behind the cursor forever.
      */
     private suspend fun seed(uid: String, remote: FirestoreSyncRemote) {
-        val cursor = state.seedCursor(uid)
+        val cursors = state.seedCursors(uid)
         val seeder = SyncSeeder(
             gateOpen = { recorders.values.any { it.enabled } },
             page = { mode, collection, at, limit ->
@@ -526,32 +526,40 @@ class CloudSyncService(
                 recorder.seed(stamped) != com.voicechat.assistant.sync.EnqueueResult.REJECTED_FULL
             },
         )
-        val rows = seeder.seed(cursor)
+        val rows = seeder.seed(cursors)
         if (!rows.advanced) {
             AppLog.info(LogCategory.SYNC, "Seed skipped: the upload queue is closed")
             return
         }
         var queued = rows.queued
-        val reachedCursor = rows.cursor
+        var positions = rows.cursors
 
         if (rows.stoppedByFullQueue) {
             AppLog.warn(
                 LogCategory.SYNC,
                 "Seed stopped: the outbox is full",
-                "queued=$queued cursor=${reachedCursor.updatedAt}/${reachedCursor.recordId}",
+                "queued=$queued",
             )
         } else {
             tutorStore.syncRecord()?.let { record ->
-                if (record.updatedAt > reachedCursor.updatedAt) {
+                val tutorCursor = positions.get(
+                    ConversationMode.SPANISH_TUTOR,
+                    SyncCollection.TUTOR_PROGRESS,
+                )
+                if (record.updatedAt > tutorCursor.updatedAt) {
                     val recorder = recorders[ConversationMode.SPANISH_TUTOR]
                     val stamp = recorder?.stamp()
                     if (recorder != null && stamp != null) {
-                        recorder.seed(
-                            if (record.updatedBy.isBlank()) {
-                                record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
-                            } else {
-                                record
-                            },
+                        val seeded = if (record.updatedBy.isBlank()) {
+                            record.copy(stamp = record.stamp.copy(updatedBy = stamp.updatedBy))
+                        } else {
+                            record
+                        }
+                        recorder.seed(seeded)
+                        positions = positions.with(
+                            ConversationMode.SPANISH_TUTOR,
+                            SyncCollection.TUTOR_PROGRESS,
+                            SeedCursor(record.updatedAt, record.key.recordId),
                         )
                         queued++
                     }
@@ -562,27 +570,35 @@ class CloudSyncService(
             val recorder = recorders[ConversationMode.ASSISTANT]
             if (recorder != null && accountFields != null) {
                 val stamp = recorder.stamp()
+                val settingsCursor = positions.get(null, SyncCollection.SETTINGS)
                 val toQueue = SyncSeed.settingsToQueue(
                     localSnapshot = SettingsSync.snapshot(settings.current()),
                     stamps = state.snapshot().settingsStamps,
                     accountFields = accountFields,
-                    cursor = reachedCursor.updatedAt,
+                    cursor = settingsCursor.updatedAt,
                 )
-                toQueue.forEach { (wire, value) ->
-                    recorder.seedSetting(wire, value, stamp)
-                    queued++
+                if (toQueue.isNotEmpty()) {
+                    toQueue.forEach { (wire, value) ->
+                        recorder.seedSetting(wire, value, stamp)
+                        queued++
+                    }
+                    positions = positions.with(
+                        null,
+                        SyncCollection.SETTINGS,
+                        SeedCursor(stamp.updatedAt, ""),
+                    )
                 }
             }
         }
 
-        // The cursor is the last accepted row, never the clock: a row the queue
-        // refused must stay in front of it.
-        state.markSeeded(uid, reachedCursor)
+        // Each collection carries its own cursor; a row the queue refused stays in
+        // front of the collection's cursor.
+        state.markSeeded(uid, positions)
         if (queued > 0) {
             AppLog.info(
                 LogCategory.SYNC,
                 "Seeded $queued local change(s) for this account",
-                "cursor=${reachedCursor.updatedAt}/${reachedCursor.recordId}",
+                "positions=${positions.positions.size}",
             )
         }
     }

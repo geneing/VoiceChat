@@ -13,15 +13,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The seed walk: a library larger than one batch must be uploaded completely, a
- * run of rows sharing one millisecond must not be cut in half, a closed gate must
- * never advance the cursor, and a **full queue** must stop the walk with the
- * cursor on the last accepted row so the next cycle resumes there.
+ * The seed walk: every collection starts from its own cursor, a library larger
+ * than one batch is uploaded completely, a run of rows sharing one millisecond is
+ * not cut in half, a closed gate never advances a cursor, and a **full queue**
+ * stops the walk with the cursor on the last accepted row.
+ *
+ * The multi-collection cases are the ones that catch a shared position: chats and
+ * messages are written together, so one collection's cursor sitting ahead of
+ * another's rows silently skipped everything after chats.
  */
 class SyncSeederTest {
 
-    private fun record(id: String, updatedAt: Long): SyncRecord = SyncRecord(
-        key = SyncKey.record(SyncCollection.CHATS, ConversationMode.ASSISTANT, id),
+    private fun record(
+        collection: SyncCollection,
+        id: String,
+        updatedAt: Long,
+        mode: ConversationMode = ConversationMode.ASSISTANT,
+    ): SyncRecord = SyncRecord(
+        key = SyncKey.record(collection, mode, id),
         stamp = VersionStamp(updatedAt, "device-a"),
         payload = JsonObject(emptyMap()),
     )
@@ -29,7 +38,7 @@ class SyncSeederTest {
     /** Rows per (mode, collection), behaving like the `(updatedAt, id)` page. */
     private class Store(rows: List<SyncRecord>) {
         private val byKey = rows.groupBy { it.key.mode to it.key.collection }
-        val cursors = mutableListOf<SeedCursor>()
+        val cursors = mutableListOf<Pair<SyncCollection, SeedCursor>>()
 
         suspend fun page(
             mode: ConversationMode,
@@ -37,7 +46,7 @@ class SyncSeederTest {
             cursor: SeedCursor,
             limit: Int,
         ): List<SyncRecord> {
-            cursors += cursor
+            cursors += collection to cursor
             return byKey[mode to collection].orEmpty()
                 .filter { cursor.isBefore(it) }
                 .sortedWith(compareBy({ it.updatedAt }, { it.key.recordId }))
@@ -58,68 +67,127 @@ class SyncSeederTest {
     )
 
     @Test
-    fun `a library larger than one batch is seeded completely`() = runTest {
-        val rows = (1..7).map { record("chat-$it", it.toLong()) }
+    fun `every collection is seeded from its own cursor`() = runTest {
+        // A chat touched after its messages: the chat clock is ahead of theirs, so a
+        // shared position would start the messages walk past their own rows.
+        val rows = listOf(
+            record(SyncCollection.CHATS, "chat-1", 20),
+            record(SyncCollection.MESSAGES, "msg-1", 10),
+            record(SyncCollection.MESSAGES, "msg-2", 15),
+            record(SyncCollection.MEMORY, "fact-1", 30),
+        )
         val store = Store(rows)
         val queued = mutableListOf<SyncRecord>()
-        val result = seeder(store, batch = 3) { _, record -> queued += record; true }.seed(SeedCursor.START)
+        val result = seeder(store, batch = 10) { _, record -> queued += record; true }
+            .seed(SeedCursors.EMPTY)
+
+        assertEquals(
+            "chats, both messages and the fact must all be seeded",
+            setOf("chat-1", "msg-1", "msg-2", "fact-1"),
+            queued.map { it.key.recordId }.toSet(),
+        )
+        assertEquals(4, result.queued)
+        assertEquals(20L, result.cursors.get(ConversationMode.ASSISTANT, SyncCollection.CHATS).updatedAt)
+        assertEquals(15L, result.cursors.get(ConversationMode.ASSISTANT, SyncCollection.MESSAGES).updatedAt)
+        assertEquals(30L, result.cursors.get(ConversationMode.ASSISTANT, SyncCollection.MEMORY).updatedAt)
+    }
+
+    @Test
+    fun `a chat and its message sharing one stamp both seed`() = runTest {
+        // `addMessage` stamps the message and touches the chat in the same
+        // millisecond; whether the message survives a shared cursor then depends on
+        // UUID order, which is exactly what must not matter.
+        val rows = listOf(
+            record(SyncCollection.CHATS, "z-chat", 10),
+            record(SyncCollection.MESSAGES, "a-message", 10),
+        )
+        val store = Store(rows)
+        val queued = mutableListOf<SyncRecord>()
+        val result = seeder(store, batch = 10) { _, record -> queued += record; true }
+            .seed(SeedCursors.EMPTY)
+
+        assertEquals(
+            "the message sorts before the chat id but must still be seeded",
+            setOf("z-chat", "a-message"),
+            queued.map { it.key.recordId }.toSet(),
+        )
+        assertEquals(2, result.queued)
+    }
+
+    @Test
+    fun `a library larger than one batch is seeded completely`() = runTest {
+        val rows = (1..7).map { record(SyncCollection.CHATS, "chat-$it", it.toLong()) }
+        val store = Store(rows)
+        val queued = mutableListOf<SyncRecord>()
+        val result = seeder(store, batch = 3) { _, record -> queued += record; true }
+            .seed(SeedCursors.EMPTY)
 
         assertEquals("all seven rows must be seeded, not just the first page", 7, queued.size)
         assertEquals(7, result.queued)
         assertTrue(result.advanced)
-        assertEquals("chat-7", result.cursor.recordId)
-        assertTrue("the keyset moved between pages", store.cursors.any { it.recordId.isNotEmpty() })
+        assertEquals("chat-7", result.cursors.get(ConversationMode.ASSISTANT, SyncCollection.CHATS).recordId)
     }
 
     @Test
     fun `a run of rows sharing one millisecond is seeded exactly, not cut at the page`() = runTest {
         // Deleting a 600-message chat stamps every tombstone with one time; a cursor
         // that only knew the time would re-read the same page or lose the tail.
-        val rows = (1..600).map { record("msg-%03d".format(it), 5_000) }
+        val rows = (1..600).map { record(SyncCollection.MESSAGES, "msg-%03d".format(it), 5_000) }
         val store = Store(rows)
         val queued = mutableListOf<SyncRecord>()
         val result = seeder(store, batch = 100) { _, record -> queued += record; true }
-            .seed(SeedCursor.START)
+            .seed(SeedCursors.EMPTY)
 
         assertEquals(600, result.queued)
         assertEquals(600, queued.size)
         assertEquals("every row exactly once", 600, queued.distinctBy { it.key }.size)
-        assertEquals("msg-600", result.cursor.recordId)
-        assertEquals(5_000L, result.cursor.updatedAt)
+        assertEquals(
+            "msg-600",
+            result.cursors.get(ConversationMode.ASSISTANT, SyncCollection.MESSAGES).recordId,
+        )
     }
 
     @Test
     fun `a closed gate queues nothing and does not advance the cursor`() = runTest {
-        val store = Store(listOf(record("chat-1", 1)))
+        val store = Store(listOf(record(SyncCollection.CHATS, "chat-1", 1)))
         val queued = mutableListOf<SyncRecord>()
         val result = seeder(store, gate = false) { _, record -> queued += record; true }
-            .seed(SeedCursor.START)
+            .seed(SeedCursors.EMPTY)
 
         assertTrue(queued.isEmpty())
         assertEquals(0, result.queued)
         assertFalse("a seed that queued nothing must not mark the library done", result.advanced)
-        assertEquals(SeedCursor.START, result.cursor)
+        assertEquals(SeedCursors.EMPTY, result.cursors)
         assertTrue(store.cursors.isEmpty())
     }
 
     @Test
     fun `a second run reads from the cursor, not from zero`() = runTest {
-        val rows = (1..4).map { record("chat-$it", it.toLong()) }
+        val rows = (1..4).map { record(SyncCollection.CHATS, "chat-$it", it.toLong()) }
         val store = Store(rows)
         val queued = mutableListOf<SyncRecord>()
-        val start = SeedCursor(updatedAt = 2, recordId = "chat-2")
+        val start = SeedCursors.EMPTY.with(
+            ConversationMode.ASSISTANT,
+            SyncCollection.CHATS,
+            SeedCursor(updatedAt = 2, recordId = "chat-2"),
+        )
         val result = seeder(store, batch = 10) { _, record -> queued += record; true }.seed(start)
 
         assertTrue(result.advanced)
         assertEquals("only the rows behind the cursor", 2, queued.size)
-        assertEquals("the first read starts at the cursor", start, store.cursors.first())
+        assertEquals(
+            "the first chat read starts at the stored cursor",
+            SeedCursor(2, "chat-2"),
+            store.cursors.first { it.first == SyncCollection.CHATS }.second,
+        )
     }
 
     @Test
     fun `a full queue stops the walk and the next run resumes exactly there`() = runTest {
-        // The full outbox must not let the cursor jump past rows that were never
+        // The full outbox must not let a cursor jump past rows that were never
         // queued: that is how a library over the cap never finishes backing up.
-        val rows = (1..10).map { record("chat-$it", it.toLong()) }
+        val rows = (1..10).map { record(SyncCollection.CHATS, "chat-$it", it.toLong()) } +
+            listOf(record(SyncCollection.MESSAGES, "msg-1", 50))
         val store = Store(rows)
         val queued = mutableListOf<String>()
         var capacity = 4
@@ -132,17 +200,24 @@ class SyncSeederTest {
             }
         }
 
-        val first = seeder(store, batch = 3, enqueue = enqueue).seed(SeedCursor.START)
+        val first = seeder(store, batch = 3, enqueue = enqueue).seed(SeedCursors.EMPTY)
         assertEquals("only what the queue accepted", 4, first.queued)
         assertTrue(first.stoppedByFullQueue)
-        assertEquals("chat-4", first.cursor.recordId)
-        assertEquals(4L, first.cursor.updatedAt)
+        assertEquals(
+            "chat-4",
+            first.cursors.get(ConversationMode.ASSISTANT, SyncCollection.CHATS).recordId,
+        )
+        assertEquals(
+            "the collection that was not reached keeps its old cursor",
+            SeedCursor.START,
+            first.cursors.get(ConversationMode.ASSISTANT, SyncCollection.MESSAGES),
+        )
 
         capacity = 100
-        val second = seeder(store, batch = 3, enqueue = enqueue).seed(first.cursor)
-        assertEquals("the refused tail is resumed", 6, second.queued)
-        assertEquals(10, queued.distinct().size)
-        assertEquals("chat-10", second.cursor.recordId)
+        val second = seeder(store, batch = 3, enqueue = enqueue).seed(first.cursors)
+        assertEquals("the refused tail is resumed", 7, second.queued)
+        assertEquals(11, queued.distinct().size)
+        assertTrue(queued.contains("msg-1"))
         assertFalse(second.stoppedByFullQueue)
     }
 }

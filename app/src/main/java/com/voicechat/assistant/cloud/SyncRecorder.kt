@@ -164,7 +164,43 @@ class SyncRecorder(
      */
     suspend fun seed(record: SyncRecord): EnqueueResult {
         if (!enabled) return EnqueueResult.IGNORED_STALE
+        // A seeded row goes through the same cap reporting as a live write.
+        reportSeedCaps(record)
         return enqueue(record, force = true)
+    }
+
+    /** The cap guard for a row that is already a payload (the seed path). */
+    private fun reportSeedCaps(record: SyncRecord) {
+        fun value(field: String): String? =
+            (record.payload[field] as? kotlinx.serialization.json.JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+
+        when (record.key.collection) {
+            SyncCollection.CHATS -> {
+                value("title")?.let {
+                    reportCap(record.key.recordId, it, SyncLimits.CHAT_TITLE, "chat title")
+                }
+                value("preview")?.let {
+                    reportCap(record.key.recordId, it, SyncLimits.CHAT_PREVIEW, "chat preview")
+                }
+            }
+            SyncCollection.MESSAGES -> value("text")?.let {
+                reportCap(record.key.recordId, it, SyncLimits.MESSAGE_TEXT, "message text")
+            }
+            SyncCollection.MEMORY -> {
+                value("text")?.let {
+                    reportCap(record.key.recordId, it, SyncLimits.MEMORY_TEXT, "memory fact text")
+                }
+                value("keywords")?.let {
+                    reportCap(record.key.recordId, it, SyncLimits.MEMORY_KEYWORDS, "memory keywords")
+                }
+                value("subject")?.let {
+                    reportCap(record.key.recordId, it, SyncLimits.MEMORY_SUBJECT, "memory subject")
+                }
+            }
+            else -> Unit
+        }
     }
 
     private suspend fun queue(record: SyncRecord) {

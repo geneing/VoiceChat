@@ -1,11 +1,13 @@
 package com.voicechat.assistant.cloud
 
+import com.voicechat.assistant.sync.SyncCollection
+import com.voicechat.assistant.sync.SyncPaths
 import com.voicechat.assistant.sync.SyncRecord
 import com.voicechat.assistant.tutor.ConversationMode
 import kotlinx.serialization.Serializable
 
 /**
- * A position in the seed walk, ordered by `(updatedAt, id)`.
+ * A position in the seed walk of one collection, ordered by `(updatedAt, id)`.
  *
  * The id is what makes a run of rows that share one millisecond pageable: deleting
  * a 600-message chat stamps every tombstone with the same time, and a cursor that
@@ -28,53 +30,101 @@ data class SeedCursor(
 }
 
 /**
+ * One seed position **per collection and mode**: chats, messages and memory of
+ * each mode, the tutor record and the settings document.
+ *
+ * A single position cannot describe a library. Chats and messages are written
+ * together, so their clocks interleave; carrying the chat position into the
+ * messages walk started that walk past its own rows, and the collections after it
+ * were skipped the same way — the first sign-in uploaded chats only and then
+ * stored a cursor ahead of everything else.
+ */
+@Serializable
+data class SeedCursors(
+    val positions: Map<String, SeedCursor> = emptyMap(),
+) {
+
+    fun get(mode: ConversationMode?, collection: SyncCollection): SeedCursor =
+        positions[key(mode, collection)] ?: SeedCursor.START
+
+    fun with(mode: ConversationMode?, collection: SyncCollection, cursor: SeedCursor): SeedCursors =
+        SeedCursors(positions + (key(mode, collection) to cursor))
+
+    companion object {
+        val EMPTY = SeedCursors()
+
+        fun key(mode: ConversationMode?, collection: SyncCollection): String =
+            "${collection.wire}/${SyncPaths.modeKey(mode)}"
+
+        /** Every position at [cursor], used when migrating the retired single cursor. */
+        fun allAt(cursor: SeedCursor): SeedCursors {
+            var result = EMPTY
+            ConversationMode.entries.forEach { mode ->
+                SyncPlan.recordCollections.forEach { collection ->
+                    result = result.with(mode, collection, cursor)
+                }
+            }
+            result = result.with(ConversationMode.SPANISH_TUTOR, SyncCollection.TUTOR_PROGRESS, cursor)
+            return result.with(null, SyncCollection.SETTINGS, cursor)
+        }
+    }
+}
+
+/**
  * The seed: everything this device had before sign-in (and everything written
  * while signed out) is queued once, so the Settings promise "signing in backs up
  * this device" is true.
  *
- * It pages forward with a `(updatedAt, id)` keyset, so a library larger than one
- * batch is walked completely and a burst of rows sharing one millisecond is not
- * cut in half. The gate is checked before anything: the recorders refuse to queue
- * while signed out, and a seed that queued nothing must not move the cursor.
+ * Each collection walks from its own cursor with a `(updatedAt, id)` keyset, so a
+ * library larger than one batch is walked completely, a burst of rows sharing one
+ * millisecond is not cut in half, and one collection's position cannot hide
+ * another's rows. The gate is checked before anything: the recorders refuse to
+ * queue while signed out, and a seed that queued nothing must not move a cursor.
  *
- * A **full outbox stops the walk**. The cursor only moves to the last row the
- * queue actually accepted, so the next cycle resumes exactly there instead of
- * leaving the refused tail behind for good.
+ * A **full outbox stops the walk**. Only the collection being walked records the
+ * last row the queue accepted; the next cycle resumes exactly there, and the
+ * collections that were not reached keep their old cursors.
  */
 class SyncSeeder(
     private val batchSize: Int = DEFAULT_BATCH,
     private val gateOpen: () -> Boolean,
-    private val page: suspend (ConversationMode, com.voicechat.assistant.sync.SyncCollection, SeedCursor, Int) -> List<SyncRecord>,
+    private val page: suspend (ConversationMode, SyncCollection, SeedCursor, Int) -> List<SyncRecord>,
     /** Returns false when the queue refused the row (it is full). */
     private val enqueue: suspend (ConversationMode, SyncRecord) -> Boolean,
 ) {
 
     data class Result(
         val queued: Int = 0,
-        val cursor: SeedCursor = SeedCursor.START,
+        val cursors: SeedCursors = SeedCursors.EMPTY,
         /** False when the gate was closed, so the caller must not move the cursor. */
         val advanced: Boolean = false,
         /** True when the outbox filled up and the walk stopped before the end. */
         val stoppedByFullQueue: Boolean = false,
     )
 
-    suspend fun seed(cursor: SeedCursor): Result {
+    suspend fun seed(cursors: SeedCursors): Result {
         // A worker can win the race against the auth listener; queueing nothing
         // and moving the cursor would silently lose the library.
-        if (!gateOpen()) return Result(queued = 0, cursor = cursor, advanced = false)
+        if (!gateOpen()) return Result(queued = 0, cursors = cursors, advanced = false)
 
-        var current = cursor
+        var positions = cursors
         var queued = 0
         var stopped = false
 
         walk@ for (mode in ConversationMode.entries) {
             for (collection in SyncPlan.recordCollections) {
+                // Reset per sequence: a chat's position says nothing about messages.
+                var current = cursors.get(mode, collection)
                 while (true) {
                     val page = page(mode, collection, current, batchSize)
                     if (page.isEmpty()) break
                     for (record in page) {
                         if (!current.isBefore(record)) continue
                         if (!enqueue(mode, record)) {
+                            // The queue is full: remember how far this collection got
+                            // (the last row it accepted) and leave the others where
+                            // they were.
+                            positions = positions.with(mode, collection, current)
                             stopped = true
                             break@walk
                         }
@@ -83,9 +133,11 @@ class SyncSeeder(
                     }
                     if (page.size < batchSize) break
                 }
+                positions = positions.with(mode, collection, current)
             }
         }
-        return Result(queued = queued, cursor = current, advanced = true, stoppedByFullQueue = stopped)
+
+        return Result(queued = queued, cursors = positions, advanced = true, stoppedByFullQueue = stopped)
     }
 
     companion object {

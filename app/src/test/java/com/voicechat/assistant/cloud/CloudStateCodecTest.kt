@@ -76,12 +76,22 @@ class CloudStateCodecTest {
     }
 
     @Test
-    fun `seed cursors are kept per account`() {
+    fun `seed cursors are kept per account and per collection`() {
+        val first = SeedCursors.EMPTY
+            .with(ConversationMode.ASSISTANT, SyncCollection.CHATS, SeedCursor(1_700_000_000_000, "chat-9"))
+            .with(ConversationMode.ASSISTANT, SyncCollection.MESSAGES, SeedCursor(1_600_000_000_000, "msg-3"))
+            .with(ConversationMode.SPANISH_TUTOR, SyncCollection.MEMORY, SeedCursor(5, "fact-1"))
         val cursors = mapOf(
-            "uid-1" to SeedCursor(updatedAt = 1_700_000_000_000, recordId = "chat-9"),
-            "uid-2" to SeedCursor(updatedAt = 5, recordId = "chat-1"),
+            "uid-1" to first,
+            "uid-2" to SeedCursors.allAt(SeedCursor(5, "chat-1")),
         )
-        assertEquals(cursors, CloudStateCodec.decodeSeedCursors(CloudStateCodec.encodeSeedCursors(cursors)))
+        val restored = CloudStateCodec.decodeSeedCursors(CloudStateCodec.encodeSeedCursors(cursors))
+        assertEquals(cursors, restored)
+        assertEquals(
+            "a collection keeps its own position",
+            SeedCursor(1_600_000_000_000, "msg-3"),
+            restored.getValue("uid-1").get(ConversationMode.ASSISTANT, SyncCollection.MESSAGES),
+        )
         assertTrue(CloudStateCodec.decodeSeedCursors("{").isEmpty())
         assertTrue(CloudStateCodec.decodeSeedCursors(null).isEmpty())
     }
