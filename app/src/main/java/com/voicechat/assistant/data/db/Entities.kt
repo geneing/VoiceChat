@@ -1,4 +1,4 @@
-﻿package com.voicechat.assistant.data.db
+package com.voicechat.assistant.data.db
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
