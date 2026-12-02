@@ -1,0 +1,127 @@
+rules_version = '2';
+
+// Firestore rules for VoiceChat cloud sync — see docs/cloud-sync.md.
+//
+// Deployed by hand, never by the app:
+//   firebase deploy --only firestore:rules
+//
+// Shape: nothing is readable or writable without a signed-in user, a user can
+// only touch their own subtree, and every document must look like the schema in
+// §3 of the design so a client bug cannot store garbage or megabytes.
+//
+// Device authentication is not modelled: every device is the same Firebase
+// account, so `updatedBy` is a client-supplied device id and cannot be verified
+// here. It is only a tie-break, never a permission.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function ownsUser(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // Every synced document carries these.
+    function hasSyncMetadata() {
+      return request.resource.data.keys().hasAll(
+               ['updatedAt', 'updatedBy', 'deleted', 'serverUpdatedAt'])
+        && request.resource.data.updatedAt is int
+        && request.resource.data.updatedBy is string
+        && request.resource.data.deleted is bool;
+    }
+
+    function idMatchesDocId() {
+      return request.resource.data.id == request.resource.id;
+    }
+
+    function short(value, max) {
+      return value is string && value.size() <= max;
+    }
+
+    function validChat() {
+      return hasSyncMetadata() && idMatchesDocId()
+        && short(request.resource.data.title, 500)
+        && short(request.resource.data.preview, 500)
+        && request.resource.data.createdAt is int;
+    }
+
+    function validMessage() {
+      return hasSyncMetadata() && idMatchesDocId()
+        && short(request.resource.data.chatId, 64)
+        && short(request.resource.data.role, 16)
+        && short(request.resource.data.kind, 16)
+        && short(request.resource.data.text, 20000)
+        && request.resource.data.createdAt is int;
+    }
+
+    function validMemoryFact() {
+      return hasSyncMetadata() && idMatchesDocId()
+        && short(request.resource.data.kind, 32)
+        && short(request.resource.data.subject, 300)
+        && short(request.resource.data.text, 1000)
+        && short(request.resource.data.keywords, 2000);
+    }
+
+    function validProgress() {
+      return hasSyncMetadata()
+        && short(request.resource.data.progressJson, 200000);
+    }
+
+    function validSettings() {
+      return request.resource.data.keys().hasAll(['fields', 'updatedAt', 'updatedBy'])
+        && request.resource.data.fields is map
+        && request.resource.data.updatedAt is int;
+    }
+
+    // Profile and device registry: each device may add or refresh only its own
+    // entry, and nobody may delete the account document from a client.
+    match /users/{uid} {
+      allow get, list: if ownsUser(uid);
+      allow create: if ownsUser(uid)
+        && request.resource.data.keys().hasAll(['email', 'createdAt', 'devices']);
+      allow update: if ownsUser(uid)
+        && request.resource.data.devices is map
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if false;
+    }
+
+    match /users/{uid}/settings/{docId} {
+      allow read: if ownsUser(uid);
+      allow write: if ownsUser(uid) && validSettings();
+      allow delete: if false;   // settings are reset by writing an empty field map
+    }
+
+    match /users/{uid}/modes/{mode}/chats/{chatId} {
+      allow read: if ownsUser(uid);
+      allow write: if ownsUser(uid) && validChat();
+      allow delete: if false;   // only tombstones, never a hard delete from a client
+    }
+
+    match /users/{uid}/modes/{mode}/messages/{messageId} {
+      allow read: if ownsUser(uid);
+      allow write: if ownsUser(uid) && validMessage();
+      allow delete: if false;
+    }
+
+    match /users/{uid}/modes/{mode}/memory/{factId} {
+      allow read: if ownsUser(uid);
+      allow write: if ownsUser(uid) && validMemoryFact();
+      allow delete: if false;
+    }
+
+    match /users/{uid}/modes/{mode}/tutor_progress/{docId} {
+      allow read: if ownsUser(uid);
+      allow write: if ownsUser(uid) && validProgress();
+      allow delete: if false;
+    }
+
+    // Everything else, including any path that tries to escape the user subtree.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
