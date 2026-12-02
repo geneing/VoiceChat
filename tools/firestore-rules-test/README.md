@@ -2,7 +2,7 @@
 
 Evaluates `docs/firestore.rules` against the real Firestore emulator. This is the
 only place the rules are actually executed: the JVM suite cannot run Firestore,
-so `cloud/FirestoreContractTest` is a lint that compares the documents the adapter
+so `cloud/FirestoreRulesLintTest` is a lint that compares the documents the adapter
 writes with the fields the rules require, and this script is the behaviour check.
 
 ## Why it is not part of the Gradle build

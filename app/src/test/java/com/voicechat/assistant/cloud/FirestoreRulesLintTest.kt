@@ -143,7 +143,10 @@ class FirestoreRulesLintTest {
         // Keep the writer's limits in step with the rules; otherwise the client
         // would queue a document the server rejects.
         val caps = com.voicechat.assistant.sync.SyncLimits
-        assertTrue(caps.MESSAGE_TEXT <= 20_000)
+        val rules = read(rules)
+        assertTrue("the message cap must match the rule (500000): $rules", rules.contains("500000"))
+        assertTrue(caps.MESSAGE_TEXT <= 500_000)
+        assertTrue("the tutor record must fit its rule", caps.TUTOR_PROGRESS_JSON <= 800_000)
         assertTrue(caps.MEMORY_TEXT <= 1_000)
         assertTrue(caps.MEMORY_KEYWORDS <= 2_000)
         assertTrue(caps.CHAT_TITLE <= 500)

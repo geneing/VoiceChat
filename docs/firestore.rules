@@ -75,7 +75,7 @@ service cloud.firestore {
              short(request.resource.data.chatId, 64)
              && short(request.resource.data.role, 16)
              && short(request.resource.data.kind, 16)
-             && short(request.resource.data.text, 20000)
+             && short(request.resource.data.text, 500000)
              && request.resource.data.createdAt is int));
     }
 
@@ -90,7 +90,7 @@ service cloud.firestore {
 
     function validProgress() {
       return hasSyncMetadata()
-        && (isTombstone() || short(request.resource.data.progressJson, 200000));
+        && (isTombstone() || short(request.resource.data.progressJson, 800000));
     }
 
     function validSettings() {

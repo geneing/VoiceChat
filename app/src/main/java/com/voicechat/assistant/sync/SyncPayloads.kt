@@ -274,9 +274,12 @@ object SyncMapper {
         stamp = stamp,
         payload = encode(
             TutorProgressPayload(
-                progressJson = SyncLimits.cap(
-                    TutorProgress.json.encodeToString(TutorProgress.serializer(), progress),
-                    SyncLimits.TUTOR_PROGRESS_JSON,
+                // Never truncated: a cut JSON cannot be parsed on any device, so
+                // the record would be unreadable everywhere. A record over the cap
+                // is refused by SyncRecorder instead of being silently mangled.
+                progressJson = TutorProgress.json.encodeToString(
+                    TutorProgress.serializer(),
+                    progress,
                 ),
                 updatedAt = stamp.updatedAt,
                 updatedBy = stamp.updatedBy,

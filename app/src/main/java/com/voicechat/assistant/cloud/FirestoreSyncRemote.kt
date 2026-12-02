@@ -116,20 +116,26 @@ class FirestoreSyncRemote(
          * interchangeable: a permission denial is not a bad document, and treating
          * it as one would skip the whole queue and report success.
          */
-        fun failureFor(code: FirebaseFirestoreException.Code): SyncRemoteFailure = when (code) {
-            FirebaseFirestoreException.Code.UNAVAILABLE,
-            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
-            FirebaseFirestoreException.Code.INTERNAL,
-            FirebaseFirestoreException.Code.ABORTED,
-            FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED,
-            FirebaseFirestoreException.Code.UNKNOWN,
-            -> SyncRemoteFailure.TRANSIENT
+        fun failureFor(codeName: String): SyncRemoteFailure = when (codeName) {
+            // The server named this document: retrying the same bytes cannot work.
+            "INVALID_ARGUMENT",
+            "NOT_FOUND",
+            "FAILED_PRECONDITION",
+            "ALREADY_EXISTS",
+            "OUT_OF_RANGE",
+            "DATA_LOSS",
+            -> SyncRemoteFailure.DOCUMENT_REJECTED
 
-            FirebaseFirestoreException.Code.PERMISSION_DENIED,
-            FirebaseFirestoreException.Code.UNAUTHENTICATED,
+            "PERMISSION_DENIED",
+            "UNAUTHENTICATED",
             -> SyncRemoteFailure.ACCOUNT_DENIED
 
-            else -> SyncRemoteFailure.DOCUMENT_REJECTED
+            // Everything else — UNAVAILABLE, DEADLINE_EXCEEDED, INTERNAL, ABORTED,
+            // RESOURCE_EXHAUSTED, CANCELLED, UNKNOWN and any future code — is
+            // treated as transient. Skipping it as a rejected document would burn
+            // the entry (and retry it forever) on a failure that is not about the
+            // document at all.
+            else -> SyncRemoteFailure.TRANSIENT
         }
     }
 
@@ -427,7 +433,7 @@ class FirestoreSyncRemote(
     } catch (error: FirebaseFirestoreException) {
         throw SyncRemoteException(
             message = "$operation: ${error.message ?: error.code.name}",
-            failure = failureFor(error.code),
+            failure = failureFor(error.code.name),
             code = error.code.name,
             cause = error,
         )

@@ -21,6 +21,7 @@ const {
   deleteDoc,
   collection,
   getDocs,
+  serverTimestamp,
 } = require('firebase/firestore');
 
 const RULES = fs.readFileSync(path.join(__dirname, '..', '..', 'docs', 'firestore.rules'), 'utf8');
@@ -28,12 +29,20 @@ const PROJECT = 'voicechat-rules-test';
 const HOST = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8081';
 
 let failures = 0;
-function check(name, ok, detail) {
-  if (ok) {
-    console.log(`  ok   ${name}`);
-  } else {
+// Accepts either a boolean or a promise, and prints the error that made a case
+// fail instead of swallowing it.
+async function check(name, value) {
+  try {
+    const ok = await value;
+    if (ok) {
+      console.log(`  ok   ${name}`);
+    } else {
+      failures += 1;
+      console.log(`  FAIL ${name}`);
+    }
+  } catch (error) {
     failures += 1;
-    console.log(`  FAIL ${name}${detail ? ' — ' + detail : ''}`);
+    console.log(`  FAIL ${name} — ${error && error.message ? error.message : error}`);
   }
 }
 
@@ -117,7 +126,7 @@ async function run() {
     deleted: false,
     preview: 'milk',
     schemaVersion: 1,
-    serverUpdatedAt: now,
+    serverUpdatedAt: serverTimestamp(),
   };
 
   await check(
@@ -142,7 +151,7 @@ async function run() {
     updatedBy: 'device-a',
     deleted: true,
     schemaVersion: 1,
-    serverUpdatedAt: now,
+    serverUpdatedAt: serverTimestamp(),
   };
 
   await check(
@@ -188,7 +197,7 @@ async function run() {
     updatedBy: 'device-a',
     deleted: false,
     schemaVersion: 1,
-    serverUpdatedAt: now,
+    serverUpdatedAt: serverTimestamp(),
   };
   const messagePath = 'users/alice/modes/assistant/messages/msg-1';
   await check(
@@ -196,9 +205,15 @@ async function run() {
     await assertSucceeds(setDoc(doc(alice, messagePath), message)).then(() => true, () => false),
   );
   await check(
-    'a message over 20 000 characters is refused',
+    'a 500 000-character message is accepted (the cap is a guard, not behaviour)',
+    await assertSucceeds(
+      setDoc(doc(alice, messagePath), { ...message, text: 'x'.repeat(500000) }),
+    ).then(() => true, () => false),
+  );
+  await check(
+    'a message over 500 000 characters is refused',
     await assertFails(
-      setDoc(doc(alice, messagePath), { ...message, text: 'x'.repeat(20001) }),
+      setDoc(doc(alice, messagePath), { ...message, text: 'x'.repeat(500001) }),
     ).then(() => true, () => false),
   );
   await check(
@@ -251,7 +266,7 @@ async function run() {
         updatedAt: now,
         updatedBy: 'device-a',
         schemaVersion: 1,
-        serverUpdatedAt: now,
+        serverUpdatedAt: serverTimestamp(),
       }),
     ).then(() => true, () => false),
   );

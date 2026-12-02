@@ -189,7 +189,10 @@ class SyncMapperTest {
     }
 
     @Test
-    fun `an over-long value is capped to what the rules accept`() {
+    fun `a long message is preserved, not truncated at the old 20k cap`() {
+        // Truncating stores a shorter text under the same updatedAt/updatedBy, so
+        // the other devices never see a conflict and the two versions never
+        // reconverge. The cap is a guard far above any real answer.
         val long = MessageEntity(
             id = "msg-1",
             chatId = "chat-1",
@@ -200,9 +203,23 @@ class SyncMapperTest {
             updatedAt = 1,
         )
         val record = SyncMapper.message(mode, long)
-        val text = com.voicechat.assistant.sync.SyncLimits.cap(long.text, 20_000)
-        assertEquals(text, record.payload["text"]?.toString()?.trim('"'))
-        assertTrue("the payload must fit the rule", (record.payload["text"]?.toString()?.length ?: 0) <= 20_002)
+        assertEquals(30_000, record.payload["text"]?.toString()?.trim('"')?.length)
+        assertEquals(long.text, SyncMapper.messageEntity(record, local = null).text)
+    }
+
+    @Test
+    fun `a long tutor record stays valid JSON`() {
+        // A truncated progressJson cannot be parsed by any device, so the record
+        // would silently never arrive. The payload must round trip whole.
+        val progress = TutorProgress(
+            level = "B2",
+            summary = "s".repeat(1_000),
+            activities = (1..1_400).map { "actividad numero $it " + "x".repeat(200) },
+        )
+        val json = TutorProgress.json.encodeToString(TutorProgress.serializer(), progress)
+        assertTrue("the fixture must be larger than the old 200k cap", json.length > 200_000)
+        val record = SyncMapper.tutorProgress(progress, VersionStamp(1, "device-a"))
+        assertEquals(progress, SyncMapper.tutorProgress(record, TutorProgress()))
     }
 
     @Test
