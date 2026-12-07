@@ -130,7 +130,6 @@ class WebSocketTransport(
         val request = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer ${config.apiKey}")
-            .header("X-DashScope-DataInspection", "enable")
             .build()
         try {
             socket = httpClient.newWebSocket(request, listener(opened))
