@@ -2,6 +2,7 @@ package com.voicechat.assistant.realtime
 
 import com.voicechat.assistant.data.model.SearchProvider
 import com.voicechat.assistant.data.model.TransportKind
+import com.voicechat.assistant.core.RealtimeDefaults
 import com.voicechat.assistant.realtime.handoff.HandoffConfig
 import com.voicechat.assistant.realtime.tools.SearchResponseParser
 import com.voicechat.assistant.realtime.tools.ToolDefinitions
@@ -16,9 +17,17 @@ class RealtimeEventParserTest {
     @Test
     fun `parses session updated`() {
         val event = RealtimeEventParser.parse(
-            """{"type":"session.updated","session":{"id":"sess_1"}}""",
+            """{"type":"session.updated","session":{"id":"sess_1","voice":"Herm"}}""",
         )
-        assertEquals(RealtimeEvent.SessionUpdated("sess_1"), event)
+        assertEquals(RealtimeEvent.SessionUpdated("sess_1", "Herm", update = true), event)
+    }
+
+    @Test
+    fun `session created is not a configuration confirmation`() {
+        val event = RealtimeEventParser.parse(
+            """{"type":"session.created","session":{"id":"sess_1","voice":"Tina"}}""",
+        )
+        assertEquals(RealtimeEvent.SessionUpdated("sess_1", "Tina", update = false), event)
     }
 
     @Test
@@ -327,6 +336,65 @@ class SessionPayloadsTest {
         assertTrue(payload.contains("\"type\":\"response.create\""))
         assertTrue(payload.contains("\"modalities\":[\"text\",\"audio\"]"))
         assertTrue(payload.contains("\"instructions\":\"Answer now.\""))
+    }
+
+    @Test
+    fun `turn detection travels on websocket and aoq but not webrtc`() {
+        val base = config.copy(voice = RealtimeDefaults.CLONED_OMNI_VOICE)
+        val websocket = SessionPayloads.sessionUpdate(base.copy(transport = TransportKind.WEBSOCKET))
+        val aoq = SessionPayloads.sessionUpdate(base.copy(transport = TransportKind.AOQ))
+        assertEquals(websocket, aoq)
+        assertTrue(websocket.contains("\"turn_detection\""))
+        assertTrue(websocket.contains("\"voice\":\"${RealtimeDefaults.CLONED_OMNI_VOICE}\""))
+
+        // The WebRTC m-line is live before the data channel can carry the
+        // update, so a turn_detection field would make the server reject the
+        // whole update and keep its default voice.
+        val webrtc = SessionPayloads.sessionUpdate(base.copy(transport = TransportKind.WEBRTC))
+        assertFalse(webrtc.contains("\"turn_detection\""))
+        assertTrue(webrtc.contains("\"voice\":\"${RealtimeDefaults.CLONED_OMNI_VOICE}\""))
+        assertTrue(webrtc.contains("\"instructions\""))
+        assertTrue(webrtc.contains("\"tools\""))
+    }
+
+    @Test
+    fun `a clone recorded for the other mode never reaches the payload`() {
+        val tutorClone = RealtimeDefaults.CLONED_TUTOR_VOICE
+        val assistant = SessionPayloads.sessionUpdate(
+            config.copy(transport = TransportKind.AOQ, voice = tutorClone),
+        )
+        assertTrue(assistant.contains("\"voice\":\"${RealtimeDefaults.CLONED_OMNI_VOICE}\""))
+        assertFalse(assistant.contains(tutorClone))
+
+        val tutor = SessionPayloads.sessionUpdate(
+            config.copy(
+                transport = TransportKind.WEBRTC,
+                voice = RealtimeDefaults.CLONED_OMNI_VOICE_HANK,
+                spanishTutor = true,
+            ),
+        )
+        assertTrue(tutor.contains("\"voice\":\"${RealtimeDefaults.CLONED_TUTOR_VOICE}\""))
+        assertFalse(tutor.contains(RealtimeDefaults.CLONED_OMNI_VOICE_HANK))
+    }
+
+    @Test
+    fun `a voice from another model never reaches the payload`() {
+        val json = SessionPayloads.sessionUpdate(
+            config.copy(
+                model = RealtimeDefaults.AUDIO_MODEL,
+                transport = TransportKind.WEBRTC,
+                voice = RealtimeDefaults.CLONED_OMNI_VOICE,
+            ),
+        )
+        assertTrue(json.contains("\"voice\":\"longanqian_v3.1\""))
+        assertFalse(json.contains(RealtimeDefaults.CLONED_OMNI_VOICE))
+    }
+
+    @Test
+    fun `the resolved voice fills both voice fields`() {
+        val json = SessionPayloads.sessionUpdate(config)
+        assertEquals(2, Regex("\"voice\":\"${RealtimeDefaults.CLONED_OMNI_VOICE}\"").findAll(json).count())
+        assertFalse(json.contains("\"voice\":\"Tina\""))
     }
 
     @Test

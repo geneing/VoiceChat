@@ -9,7 +9,6 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import com.voicechat.assistant.core.AppLog
 import com.voicechat.assistant.core.LogCategory
-import kotlin.math.sqrt
 
 /**
  * 16 kHz / mono / 16-bit PCM capture for the WebSocket transport. Chunks are
@@ -45,8 +44,7 @@ class PcmRecorder(
     @Volatile
     private var running = false
 
-    @Volatile
-    private var smoothedLevel = 0f
+    private val meter = MicLevelMeter()
 
     @SuppressLint("MissingPermission")
     fun start(preferredInput: AudioDeviceInfo? = null) {
@@ -167,7 +165,7 @@ class PcmRecorder(
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     val chunk = buffer.copyOf(read)
-                    onLevel(levelOf(chunk))
+                    onLevel(meter.levelOf(chunk))
                     gate.process(chunk).forEach(onChunk)
                     if (gate.state != gateState) {
                         gateState = gate.state
@@ -222,24 +220,6 @@ class PcmRecorder(
             )
             onLevel(0f)
         }
-    }
-
-    private fun levelOf(buffer: ByteArray): Float {
-        var sum = 0.0
-        var count = 0
-        var index = 0
-        while (index + 1 < buffer.size) {
-            val sample = (buffer[index].toInt() and 0xFF) or (buffer[index + 1].toInt() shl 8)
-            val signed = sample.toShort().toInt()
-            sum += signed.toDouble() * signed
-            count++
-            index += 2
-        }
-        if (count == 0) return smoothedLevel
-        val rms = sqrt(sum / count)
-        val normalized = (rms / 8_000.0).coerceIn(0.0, 1.0).toFloat()
-        smoothedLevel = smoothedLevel * 0.7f + normalized * 0.3f
-        return smoothedLevel
     }
 
     private fun formatDb(value: Float): String =

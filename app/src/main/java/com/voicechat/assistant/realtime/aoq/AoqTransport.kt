@@ -96,6 +96,16 @@ class AoqTransport(
     @Volatile
     private var playerStarted = false
 
+    /**
+     * False until `session.updated` arrives. The SDK publishes captured audio
+     * on a media path separate from the Data events, so media that starts before
+     * the configuration is applied makes the server reject the whole
+     * `session.update` ("Cannot change turn_detection while input audio is
+     * pending") and the session keeps its default voice, prompt and tools.
+     */
+    @Volatile
+    private var sessionConfigured = false
+
     @Volatile
     private var voipMode = true
 
@@ -116,6 +126,7 @@ class AoqTransport(
         closing = false
         mediaEnabled = false
         speakerMuted = false
+        sessionConfigured = false
 
         val credentials = AoqTokenClient.allocate(httpClient, config).getOrElse { error ->
             _state.value = TransportState.ERROR
@@ -210,9 +221,11 @@ class AoqTransport(
 
         _state.value = TransportState.CONNECTED
         startPlayer()
+        // Capture and publishing are armed here but start when the server
+        // confirms the configuration with `session.updated`; see
+        // [sessionConfigured].
         if (micEnabled) {
-            startCapture()
-            setAudioPublishing(true)
+            AppLog.info(LogCategory.AUDIO, "AOQ microphone armed; waiting for session.updated")
         } else {
             stopCapture()
             setAudioPublishing(false)
@@ -241,6 +254,12 @@ class AoqTransport(
     override fun setMicEnabled(enabled: Boolean) {
         micEnabled = enabled
         if (_state.value != TransportState.CONNECTED) return
+        if (enabled && !sessionConfigured) {
+            // No media before the session is configured: the server would
+            // discard the whole session.update while input audio is pending.
+            AppLog.info(LogCategory.AUDIO, "AOQ microphone armed; waiting for session.updated")
+            return
+        }
         if (enabled) {
             startCapture()
             setAudioPublishing(true)
@@ -273,6 +292,7 @@ class AoqTransport(
         captureStarted = false
         playerStarted = false
         mediaEnabled = false
+        sessionConfigured = false
         val current = engine
         engine = null
         if (current != null) {
@@ -500,9 +520,22 @@ class AoqTransport(
             } else {
                 AppLog.verbose(LogCategory.PROTOCOL, "← $type")
             }
-            if (type == "session.updated") {
-                // Text mode must not publish the microphone; live mode does.
-                setAudioPublishing(micEnabled)
+            if (type == "session.updated" && !sessionConfigured) {
+                // The configuration is applied: now the microphone may publish.
+                // Text mode stays silent.
+                sessionConfigured = true
+                AppLog.info(
+                    LogCategory.AUDIO,
+                    if (micEnabled) "AOQ microphone started" else "AOQ microphone stays off",
+                    "session configured",
+                )
+                if (micEnabled) {
+                    startCapture()
+                    setAudioPublishing(true)
+                } else {
+                    stopCapture()
+                    setAudioPublishing(false)
+                }
             }
             RealtimeEventParser.parse(text)?.let(::emit)
         }

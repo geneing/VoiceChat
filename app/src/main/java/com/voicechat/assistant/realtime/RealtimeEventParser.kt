@@ -28,7 +28,11 @@ object RealtimeEventParser {
         return when (type) {
             "session.created", "session.updated" -> {
                 val session = obj["session"] as? JsonObject
-                RealtimeEvent.SessionUpdated(session?.string("id"))
+                RealtimeEvent.SessionUpdated(
+                    sessionId = session?.string("id"),
+                    voice = session?.string("voice"),
+                    update = type == "session.updated",
+                )
             }
 
             "input_audio_buffer.speech_started" ->

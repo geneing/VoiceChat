@@ -64,8 +64,13 @@ $env:JAVA_HOME = "$env:USERPROFILE\.gradle\jdks\eclipse_adoptium-21-amd64-window
 .\gradlew.bat :app:assembleDebug --no-daemon
 ```
 
-- Gradle wrapper: **Gradle 8.13**, AGP 8.13.2, Kotlin 2.2.20, KSP, Compose
-  (BOM 2024.10.01), compileSdk 36, minSdk 26.
+- Gradle wrapper: **Gradle 9.9.3**, AGP 9.5.3, Kotlin 2.5.0, KSP 2.3.15, Compose
+  (BOM 2026.12.00), compileSdk 37 (minor level 1), minSdk 26, targetSdk 36.
+  AGP 9 compiles Kotlin itself (built-in Kotlin), so `org.jetbrains.kotlin.android`
+  is not applied; only the `plugin.compose` / `plugin.serialization` Kotlin
+  plugins are. The compile SDK needs the 37.1 minor level because Compose 1.13.1
+  and core 1.19.1 publish `minCompileSdk` 37.1; `minSdk` and `targetSdk` are
+  unchanged.
 - `ANDROID_HOME` must be set. Use Adoptium JDK 21 from the Gradle toolchain
   cache (the Android Studio JBR is Java 25 and OpenJ9 hangs the build):
   `$env:JAVA_HOME="$env:USERPROFILE\.gradle\jdks\eclipse_adoptium-21-amd64-windows.2"`.
@@ -196,6 +201,31 @@ with the mode it serves (and `defaultVoice` if it should be the default). Action
 `list` shows the account's clones. Cloning is billed per voice and a clone
 expires after a year unused.
 
+**Every transport honours the same voice.** `SessionPayloads.voiceFor` re-checks
+the stored voice against the model and the session's `ConversationMode` while it
+builds `session.update`, so no transport can send a clone the model cannot speak;
+`RealtimeSession` logs the voice in `Session started` and compares it with the
+voice `session.updated` reports, surfacing a mismatch ("The server is speaking
+with …") instead of quietly using another voice. Two transport rules are what
+make a clone reach the server at all:
+
+- **The microphone must never publish before `session.update` is applied.** With
+  input audio already in flight the server answers "Cannot change turn_detection
+  while input audio is pending", rejects the *whole* update and keeps its
+  default voice ("Tina"), default instructions and no tools — measured on both
+  AOQ and WebRTC before the fix. `RealtimeSession.openTransport` now sends the
+  update before enabling the microphone, and AOQ/WebRTC arm the microphone and
+  start capture/publishing only after `session.updated` (`AoqTransport` and
+  `WebRtcTransport`, both `sessionConfigured`). WebSocket keeps the update
+  ordered ahead of the first `input_audio_buffer.append` on the same socket.
+- **WebRTC omits `turn_detection`.** Its media m-line is live as soon as the SDP
+  is answered, so even a silent microphone counts as "input audio pending" and
+  any update carrying `turn_detection` is rejected with the same error.
+  `SessionPayloads.sessionUpdate` leaves the field out for WebRTC, the server's
+  default `server_vad` runs, and the clone, instructions and tools are applied;
+  WebSocket and AOQ still send the configured VAD. On WebRTC the configured VAD
+  threshold and silence timer therefore have no effect.
+
 Client events used: `session.update`, `input_audio_buffer.append` /
 `commit` / `clear`, `input_image_buffer.append`, `conversation.item.create`
 (text and `function_call_output`), `response.create`, `response.cancel`.
@@ -250,10 +280,14 @@ Two vendor quirks this code compensates for:
   transport for the whole turn and ignore audio deltas, so a typed message never
   produces sound.
 - The server rejects a `session.update` that changes `turn_detection` after the
-  session is established ("cannot change turn detection"). Never send one:
-  every session opens with the configured VAD, and live mode only starts/stops
-  capture (`AOQ` additionally pauses media publishing). Reconnecting to switch
-  modes would lose the conversation context.
+  session is established ("cannot change turn detection"), and it rejects the
+  whole update when input audio is already in flight ("Cannot change
+  turn_detection while input audio is pending"), silently keeping the default
+  voice, prompt and tools. Open every session with the configured VAD, send the
+  update before the microphone publishes, omit `turn_detection` on WebRTC, and
+  never change it on a live session; live mode only starts/stops capture (`AOQ`
+  additionally pauses media publishing). Reconnecting to switch modes would lose
+  the conversation context.
 - `qwen3.8-omni-flash-realtime` sometimes ends a turn on a promise: the response
   completes with only a `message` item ("I'll pull the latest info on that") and
   never emits a `function_call`, so the user hears the preamble and waits
@@ -619,6 +653,11 @@ hearing aid → wired → USB device; A2DP-only headsets have no microphone and 
 not selected as capture inputs. When nothing external is connected, the
 loudspeaker is forced for AEC reference.
 
+`WebRtcTransport` uses the same `AudioFocus` route and pins the module's input
+with `JavaAudioDeviceModule.setPreferredInputDevice`, so a headset microphone
+works there too (verified on a BLE headset: the capture device became the
+headset). `AoqTransport` does not: its SDK owns the audio mode and route choice.
+
 **Speech speed**: the pace comes from the prompt, not from the client. The
 vendor ignores every server-side hint (measured: `speech_rate` 1.0/1.5/2.0 and
 nested variants like `audio.output.speech_rate` and `voice_settings.speed` all
@@ -636,19 +675,42 @@ rate"), which is what the models actually follow.
 ## Transports
 
 - **WebSocket** — full feature set: mic capture, streaming TTS playback,
-  barge-in, images, tools, works on emulators. The on-device voice gate is
-  WebSocket-only. Playback is plain `PcmPlayer` at the received rate; the pace
-  comes from the prompt (see "Speech speed").
+  barge-in, images, tools, works on emulators. Playback is plain `PcmPlayer` at
+  the received rate; the pace comes from the prompt (see "Speech speed").
+  Three WebSocket capabilities genuinely cannot exist on the SDK media paths:
+  the on-device voice gate (the vendor SDK owns the live media stream, so a 1 s
+  pre-roll cannot be replayed into it and frames cannot be withheld); the raw
+  buffer events `input_audio_buffer.append` / `commit` / `clear` and
+  `input_image_buffer.append` (AOQ and WebRTC carry audio as Opus/RTP and send
+  typed images through the multimodal reasoning API); and discarding queued
+  playback for a cancelled response (WebSocket clears its own PCM queue, AOQ
+  calls `interruptAudioPlayer`, but WebRTC can only mute the remote tracks
+  because its jitter buffer and player live inside libwebrtc).
 - **WebRTC** — lowest latency media path; `org.webrtc` owns mic, AEC, noise
   suppression and playback, so `PcmRecorder`/`PcmPlayer` are not used. VAD
-  turns only. Typed image attachments use the multimodal reasoning API rather
-  than the WebRTC video track.
-- **AOQ** — implemented in `realtime/aoq/` with Alibaba's
-  `AoqClientSdk-release.aar` (v1.4.0) and `libPluginOpus.so` (in
-  `app/libs` / `app/src/main/jniLibs`). The SDK owns capture, Opus, AEC and the
-  QUIC relay; realtime events travel as Data messages using the same payloads
-  as WebSocket. The SDK renders the received audio itself and keeps its
-  hardware AEC reference.
+  turns only, and `session.update` omits `turn_detection` (the server's default
+  `server_vad` runs; see "Every transport honours the same voice"). The
+  transport keeps the platform in communication mode through `AudioFocus`, pins
+  capture to the selected headset with
+  `JavaAudioDeviceModule.setPreferredInputDevice`, feeds the mic waveform from
+  the module's samples callback (`MicLevelMeter`), and reports a dropped or
+  closed peer connection as `Closed` so recovery redials instead of sitting on
+  a dead session. `setPreferredInputDevice(null)` is not supported by the SDK
+  (NPE) and must not be called; only a real device is passed. Typed image
+  attachments use the multimodal reasoning API rather than the WebRTC video
+  track.
+- **AOQ** — implemented in `realtime/aoq/` with Alibaba's AOQ client SDK from
+  Maven Central (`com.alibaba.aoq:aoq-client-sdk:1.4.2` and
+  `com.alibaba.aoq:aoq-plugin-opus:1.4.2`; there is no AAR in `app/libs`).
+  `AoqClientEngine.getVersion()` reports `1.4.2.60342450`. The Opus plugin's
+  `libPluginOpus.so` stays in `app/src/main/jniLibs` (its binaries are identical
+  to the plugin AAR's) so `jniLibs.useLegacyPackaging` extracts it to
+  `nativeLibraryDir`, where `AoqTransport.ensureOpusPlugin` stages it into
+  `filesDir/aoq` for the SDK's plugin loader. The SDK owns capture, Opus, AEC and
+  the QUIC relay; realtime events travel as Data messages using the same
+  payloads as WebSocket. The SDK renders the received audio itself and keeps its
+  hardware AEC reference. Capture and media publishing start only after
+  `session.updated` (see "Every transport honours the same voice").
   - **Token authentication**: production puts this call on an AppServer so the
     API key never reaches the device. This private build performs the AppServer
     step in-process (`AoqTokenClient`): `POST /api/v1/webrtc/realtime?model=…`
@@ -667,7 +729,9 @@ rate"), which is what the models actually follow.
     restricts it to WebSocket and the app falls back automatically.
   - **Audio routing**: when Bluetooth/USB/hearing-aid output is connected the
     SDK runs in media mode so audio follows that route; with no external
-    output it uses VoIP mode + loudspeaker + hardware AEC. Barge-in interrupts
+    output it uses VoIP mode + loudspeaker + hardware AEC. The SDK puts the
+    platform in `MODE_IN_COMMUNICATION` and owns route selection, so AOQ does
+    not use `AudioFocus` or pin an input device itself. Barge-in interrupts
     and stops the player immediately; text turns stop and purge playback.
   - Typed image attachments use the multimodal reasoning API, not AOQ video.
 - Typed questions need both the reasoning endpoint and the realtime session for

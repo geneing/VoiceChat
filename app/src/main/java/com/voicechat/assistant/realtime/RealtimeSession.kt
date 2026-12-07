@@ -191,6 +191,8 @@ class RealtimeSession(
     /** Warm reasoning call started from a hard voice transcript. */
     private val speculation = SpeculativeHandoff()
     private var speculativeJob: Job? = null
+    /** One voice mismatch is reported per session, not once per update. */
+    private var voiceMismatchNoted = false
 
     @Volatile
     private var handoffOutcome: Result<ReasoningResult>? = null
@@ -299,6 +301,7 @@ class RealtimeSession(
         closeTransportLocked()
         this.config = config
         liveEnabled = live
+        voiceMismatchNoted = false
         cancelSpeculation("new connection")
         _state.value = SessionUiState(
             active = true,
@@ -339,7 +342,6 @@ class RealtimeSession(
             _state.update { it.copy(connected = false) }
             return result
         }
-        newTransport.setMicEnabled(live)
         // A restored session is a fresh server conversation; hand the turns the
         // client still remembers back as part of the instructions.
         val payloadConfig = if (transcript.isEmpty()) {
@@ -353,6 +355,12 @@ class RealtimeSession(
         if (!newTransport.send(SessionPayloads.sessionUpdate(payloadConfig, memoryBlock = memoryBlock))) {
             AppLog.warn(LogCategory.SESSION, "session.update could not be sent")
         }
+        // The microphone starts only after the configuration is on the wire: a
+        // session that is already publishing rejects the whole `session.update`
+        // ("Cannot change turn_detection while input audio is pending"), which
+        // silently drops the voice, instructions and tools. WebRTC and AOQ wait
+        // for `session.updated` before media starts for the same reason.
+        newTransport.setMicEnabled(live)
         _state.update {
             it.copy(
                 active = true,
@@ -369,10 +377,37 @@ class RealtimeSession(
         AppLog.info(
             LogCategory.SESSION,
             "Session started",
-            "model=${config.model} transport=${config.transport} live=$live " +
-                "restoredTurns=${transcript.size} tools=${toolNames(config.toolsJson)}",
+            "model=${config.model} transport=${config.transport} voice=${SessionPayloads.voiceFor(payloadConfig)} " +
+                "turn=${if (config.transport == TransportKind.WEBRTC) "server-default" else config.turnDetection} " +
+                "live=$live restoredTurns=${transcript.size} tools=${toolNames(config.toolsJson)}",
         )
         return Result.success(Unit)
+    }
+
+    /**
+     * `session.updated` reports the voice the server actually uses. A mismatch
+     * means the requested voice was not applied (a stale id, a clone enrolled
+     * for another model, or an update the server rejected), so it is surfaced
+     * instead of silently speaking in a different voice.
+     */
+    private fun confirmVoice(serverVoice: String?) {
+        val current = config ?: return
+        if (serverVoice.isNullOrBlank() || serverVoice == current.voice) {
+            voiceMismatchNoted = false
+            return
+        }
+        AppLog.warn(
+            LogCategory.SESSION,
+            "Server kept a different voice",
+            "requested=${current.voice} server=$serverVoice transport=${current.transport}",
+        )
+        if (!voiceMismatchNoted) {
+            voiceMismatchNoted = true
+            listener.onError(
+                "The server is speaking with $serverVoice instead of the selected voice. " +
+                    "Pick the voice again in Settings.",
+            )
+        }
     }
 
     /**
@@ -917,7 +952,12 @@ class RealtimeSession(
                 if (_state.value.connectMs < 0) {
                     _state.update { it.copy(connectMs = latency, connected = true) }
                 }
-                AppLog.info(LogCategory.SESSION, "Session configured", "id=${event.sessionId} ${latency}ms")
+                if (event.update) confirmVoice(event.voice)
+                AppLog.info(
+                    LogCategory.SESSION,
+                    "Session configured",
+                    "id=${event.sessionId} voice=${event.voice ?: "?"} ${latency}ms",
+                )
             }
 
             is RealtimeEvent.SpeechStarted -> {

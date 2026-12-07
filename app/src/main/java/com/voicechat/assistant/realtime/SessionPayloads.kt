@@ -1,6 +1,9 @@
 package com.voicechat.assistant.realtime
 
+import com.voicechat.assistant.core.RealtimeDefaults
+import com.voicechat.assistant.data.model.TransportKind
 import com.voicechat.assistant.realtime.handoff.HandoffPrompt
+import com.voicechat.assistant.tutor.ConversationMode
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -64,6 +67,7 @@ object SessionPayloads {
         now: LocalDate = LocalDate.now(),
         memoryBlock: String = "",
     ): String {
+        val voice = voiceFor(config)
         val instructions = buildString {
             append(config.instructions.trim())
             // Facts learned in earlier chats are persona context: they sit right
@@ -253,7 +257,7 @@ object SessionPayloads {
                 add(JsonPrimitive("text"))
                 add(JsonPrimitive("audio"))
             })
-            put("voice", config.voice)
+            put("voice", voice)
             put("instructions", instructions)
             put("audio", buildJsonObject {
                 put("input", buildJsonObject {
@@ -267,30 +271,38 @@ object SessionPayloads {
                     })
                 })
                 put("output", buildJsonObject {
-                    put("voice", config.voice)
+                    put("voice", voice)
                     put("format", buildJsonObject {
                         put("type", "pcm")
                         put("sample_rate", 24_000)
                     })
                 })
             })
-            if (config.turnDetection.isNotBlank()) {
-                put("turn_detection", buildJsonObject {
-                    put("type", config.turnDetection)
-                    // smart_turn/smart_turn_v2 are semantic; the vendor rejects
-                    // acoustic tuning fields for them (or ignores them).
-                    if (config.turnDetection != "smart_turn" &&
-                        config.turnDetection != "smart_turn_v2"
-                    ) {
-                        put("threshold", config.vadThreshold.toDouble())
-                        put("silence_duration_ms", config.silenceMs)
-                        // Keep enough audio before the VAD trigger; the vendor
-                        // default of 300 ms cuts the first word of a turn.
-                        put("prefix_padding_ms", config.prefixPaddingMs)
-                    }
-                })
-            } else {
-                put("turn_detection", kotlinx.serialization.json.JsonNull)
+            // WebRTC's media m-line is live as soon as the SDP is answered, so
+            // the server already has input audio in flight by the time the data
+            // channel can carry session.update. It rejects any update that
+            // touches turn detection ("Cannot change turn_detection while input
+            // audio is pending") and drops the voice, instructions and tools
+            // with it, so that transport keeps the server's default server_vad.
+            if (config.transport != TransportKind.WEBRTC) {
+                if (config.turnDetection.isNotBlank()) {
+                    put("turn_detection", buildJsonObject {
+                        put("type", config.turnDetection)
+                        // smart_turn/smart_turn_v2 are semantic; the vendor rejects
+                        // acoustic tuning fields for them (or ignores them).
+                        if (config.turnDetection != "smart_turn" &&
+                            config.turnDetection != "smart_turn_v2"
+                        ) {
+                            put("threshold", config.vadThreshold.toDouble())
+                            put("silence_duration_ms", config.silenceMs)
+                            // Keep enough audio before the VAD trigger; the vendor
+                            // default of 300 ms cuts the first word of a turn.
+                            put("prefix_padding_ms", config.prefixPaddingMs)
+                        }
+                    })
+                } else {
+                    put("turn_detection", kotlinx.serialization.json.JsonNull)
+                }
             }
             if (config.inputTranscription) {
                 put("input_audio_transcription", buildJsonObject {
@@ -315,6 +327,24 @@ object SessionPayloads {
             put("type", "session.update")
             put("session", session)
         }.toString()
+    }
+
+    /**
+     * The voice that may be sent for this session, checked for every transport:
+     * a stored id the model cannot speak, or a clone recorded for the other
+     * conversation mode, makes the server fail `session.update` with "voice not
+     * supported". The model's list is authoritative, so an unknown voice falls
+     * back to the mode's default instead of reaching the server.
+     */
+    fun voiceFor(config: SessionConfig): String {
+        val info = RealtimeDefaults.models.firstOrNull { it.id == config.model }
+            ?: return config.voice
+        val mode = if (config.spanishTutor) {
+            ConversationMode.SPANISH_TUTOR
+        } else {
+            ConversationMode.ASSISTANT
+        }
+        return info.resolveVoice(config.voice, mode)
     }
 
     fun textTurn(text: String, images: List<String> = emptyList()): List<String> {

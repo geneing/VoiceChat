@@ -4,7 +4,17 @@ import com.voicechat.assistant.data.model.TokenUsage
 
 sealed interface RealtimeEvent {
 
-    data class SessionUpdated(val sessionId: String?) : RealtimeEvent
+    /**
+     * `session.created` (the server's defaults) and `session.updated` (our
+     * configuration applied) both arrive as this event. [update] tells them
+     * apart: only `session.updated` confirms the requested voice and unlocks
+     * microphone publishing on WebRTC and AOQ.
+     */
+    data class SessionUpdated(
+        val sessionId: String?,
+        val voice: String? = null,
+        val update: Boolean = false,
+    ) : RealtimeEvent
 
     data class SpeechStarted(val itemId: String?) : RealtimeEvent
 

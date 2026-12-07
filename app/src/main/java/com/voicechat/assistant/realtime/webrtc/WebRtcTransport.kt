@@ -1,6 +1,7 @@
 package com.voicechat.assistant.realtime.webrtc
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import com.voicechat.assistant.core.AppLog
 import com.voicechat.assistant.core.LogCategory
 import com.voicechat.assistant.data.model.TransportKind
@@ -12,6 +13,8 @@ import com.voicechat.assistant.realtime.RealtimeEventParser
 import com.voicechat.assistant.realtime.RealtimeTransport
 import com.voicechat.assistant.realtime.SessionConfig
 import com.voicechat.assistant.realtime.TransportState
+import com.voicechat.assistant.realtime.audio.AudioFocus
+import com.voicechat.assistant.realtime.audio.MicLevelMeter
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,11 +104,41 @@ class WebRtcTransport(
     private var connected = CompletableDeferred<Unit>()
     private var connecting = false
 
+    /**
+     * Audio route and level metering. The audio device module owns capture, but
+     * it still needs the platform in communication mode for a headset
+     * microphone and the samples callback for the waveform, exactly like the
+     * WebSocket recorder.
+     */
+    private val focus = AudioFocus(context.applicationContext)
+    private val meter = MicLevelMeter()
+
+    /** Live-mode intent, kept while the server has not configured the session. */
+    @Volatile
+    private var micWanted = false
+
+    /** False until `session.updated`: media must not precede the configuration. */
+    @Volatile
+    private var sessionConfigured = false
+
+    /** One link-loss report per connection, whichever callback sees it first. */
+    @Volatile
+    private var linkLostReported = false
+
+    @Volatile
+    private var preferredInputId = Int.MIN_VALUE
+
+    init {
+        focus.onInputRouteChanged = { device -> applyPreferredInput(device) }
+    }
+
     override suspend fun connect(config: SessionConfig): Result<Unit> = withContext(Dispatchers.IO) {
         if (config.apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("API key is not configured."))
         }
         connecting = true
+        sessionConfigured = false
+        linkLostReported = false
         _state.value = TransportState.CONNECTING
         iceGathering = CompletableDeferred()
         connected = CompletableDeferred()
@@ -127,7 +160,9 @@ class WebRtcTransport(
 
     private suspend fun establish(config: SessionConfig) {
         WebRtcEngine.initialize(context)
-        val (pcFactory, module) = WebRtcEngine.createFactory(context)
+        val (pcFactory, module) = WebRtcEngine.createFactory(context) { samples ->
+            if (micWanted) _micLevel.value = meter.levelOf(samples)
+        }
         factory = pcFactory
         audioModule = module
         module.setAudioRecordEnabled(false)
@@ -229,11 +264,53 @@ class WebRtcTransport(
     }
 
     override fun setMicEnabled(enabled: Boolean) {
-        localTrack?.setEnabled(enabled)
-        audioModule?.setMicrophoneMute(!enabled)
-        audioModule?.setAudioRecordEnabled(enabled)
-        if (!enabled) _micLevel.value = 0f
-        AppLog.debug(LogCategory.AUDIO, "WebRTC microphone ${if (enabled) "on" else "off"}")
+        micWanted = enabled
+        applyMicState()
+    }
+
+    /**
+     * Capture starts only once `session.updated` confirms the configuration.
+     * WebRTC media and data travel on separate paths, so a microphone that is
+     * already publishing can reach the server before `session.update` and make
+     * it answer "Cannot change turn_detection while input audio is pending",
+     * which silently discards the requested voice, instructions and tools.
+     */
+    private fun applyMicState() {
+        val active = micWanted && sessionConfigured && _state.value == TransportState.CONNECTED
+        localTrack?.setEnabled(active)
+        audioModule?.setMicrophoneMute(!active)
+        audioModule?.setAudioRecordEnabled(active)
+        if (active) {
+            // Communication mode makes a connected headset expose its
+            // microphone; the module is then pinned to that input.
+            focus.acquire()
+            focus.enterVoiceMode()
+            applyPreferredInput(focus.preferredInputDevice())
+        } else {
+            _micLevel.value = 0f
+            meter.reset()
+            focus.exitVoiceMode()
+        }
+        AppLog.debug(
+            LogCategory.AUDIO,
+            "WebRTC microphone ${if (active) "on" else "off"}",
+            "wanted=$micWanted configured=$sessionConfigured state=${_state.value}",
+        )
+    }
+
+    private fun applyPreferredInput(device: AudioDeviceInfo?) {
+        val id = device?.id ?: -1
+        if (id == preferredInputId) return
+        preferredInputId = id
+        runCatching { audioModule?.setPreferredInputDevice(device) }
+            .onFailure {
+                AppLog.warn(LogCategory.AUDIO, "Could not pin the WebRTC microphone", it.message)
+            }
+        AppLog.info(
+            LogCategory.AUDIO,
+            "WebRTC capture device",
+            device?.let { "type${it.type} (${it.productName})" } ?: "system default",
+        )
     }
 
     override fun setSpeakerMuted(muted: Boolean) {
@@ -243,6 +320,9 @@ class WebRtcTransport(
 
     override fun close() {
         connecting = false
+        linkLostReported = true
+        micWanted = false
+        sessionConfigured = false
         _state.value = TransportState.DISCONNECTED
         statsJob?.cancel()
         statsJob = null
@@ -303,7 +383,10 @@ class WebRtcTransport(
         factory = null
         runCatching { audioModule?.release() }
         audioModule = null
+        preferredInputId = Int.MIN_VALUE
         _micLevel.value = 0f
+        meter.reset()
+        focus.release()
     }
 
     private fun flushPending() {
@@ -345,6 +428,10 @@ class WebRtcTransport(
         logIncoming(text)
         val event = RealtimeEventParser.parse(text) ?: return
         if (!connected.isCompleted) connected.complete(Unit)
+        if (event is RealtimeEvent.SessionUpdated && event.update && !sessionConfigured) {
+            sessionConfigured = true
+            applyMicState()
+        }
         emit(event)
     }
 
@@ -410,13 +497,31 @@ class WebRtcTransport(
                     } else {
                         // An established call dropped: hand it to the session's
                         // automatic recovery instead of dying silently.
-                        emit(RealtimeEvent.Failure("Peer connection failed"))
+                        reportLinkLost("Peer connection failed", asFailure = true)
                     }
                 }
+
+                // A dropped or closed peer connection is the WebRTC equivalent
+                // of the WebSocket closing: without this the session looked
+                // connected while nothing could flow, and only a manual retry
+                // restored it.
+                PeerConnection.PeerConnectionState.DISCONNECTED ->
+                    reportLinkLost("Peer connection disconnected", asFailure = false)
+
+                PeerConnection.PeerConnectionState.CLOSED ->
+                    reportLinkLost("Peer connection closed", asFailure = false)
 
                 else -> Unit
             }
         }
+    }
+
+    /** Reports a lost link once, to the same recovery path as a socket close. */
+    private fun reportLinkLost(reason: String, asFailure: Boolean) {
+        if (linkLostReported || !connected.isCompleted || connecting) return
+        linkLostReported = true
+        AppLog.warn(LogCategory.TRANSPORT, "WebRTC link lost", reason)
+        emit(if (asFailure) RealtimeEvent.Failure(reason) else RealtimeEvent.Closed(0, reason))
     }
 
     private suspend fun createOffer(pc: PeerConnection): SessionDescription =

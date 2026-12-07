@@ -22,7 +22,15 @@ object WebRtcEngine {
         )
     }
 
-    fun createFactory(context: Context): Pair<PeerConnectionFactory, JavaAudioDeviceModule> {
+    /**
+     * [onSamples] receives the captured PCM the module is about to publish, so
+     * the transport can drive the same microphone waveform the WebSocket
+     * recorder shows.
+     */
+    fun createFactory(
+        context: Context,
+        onSamples: (ByteArray) -> Unit,
+    ): Pair<PeerConnectionFactory, JavaAudioDeviceModule> {
         val audioModule = JavaAudioDeviceModule.builder(context.applicationContext)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
@@ -30,6 +38,12 @@ object WebRtcEngine {
             .setSampleRate(48_000)
             .setInputSampleRate(48_000)
             .setOutputSampleRate(48_000)
+            .setSamplesReadyCallback(
+                JavaAudioDeviceModule.SamplesReadyCallback { samples ->
+                    val data = samples?.data
+                    if (data != null && data.isNotEmpty()) onSamples(data)
+                },
+            )
             .createAudioDeviceModule()
         val factory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioModule)
