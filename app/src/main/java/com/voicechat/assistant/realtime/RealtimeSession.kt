@@ -17,6 +17,7 @@ import com.voicechat.assistant.realtime.handoff.HandoffPrompt
 import com.voicechat.assistant.realtime.handoff.HandoffRouter
 import com.voicechat.assistant.realtime.handoff.HandoffTrace
 import com.voicechat.assistant.realtime.handoff.HandoffUiState
+import com.voicechat.assistant.realtime.handoff.NewsDigestCache
 import com.voicechat.assistant.realtime.handoff.NewsPrompt
 import com.voicechat.assistant.realtime.handoff.ReasoningClient
 import com.voicechat.assistant.realtime.handoff.ReasoningResult
@@ -186,6 +187,14 @@ class RealtimeSession(
     /** Digest request in flight; `get_news` runs off the session mutex. */
     private var newsJob: Job? = null
     private var newsCancelled = false
+    /** The running digest, shared by every call that asks while it streams. */
+    private var newsRun: NewsRun? = null
+    /** A composed digest is reused for repeat news questions in the same window. */
+    private val digests = NewsDigestCache()
+    /** Bumped for every user turn so a stale digest is never spoken into a new one. */
+    private var turnSerial = 0
+    /** One corrective response per news turn that skipped the tool. */
+    private var newsNudgedThisTurn = false
     /** True while a typed turn is being reasoned about, before it is sent. */
     private var preReasoning = false
     /** Warm reasoning call started from a hard voice transcript. */
@@ -214,6 +223,16 @@ class RealtimeSession(
                 "Do not announce anything now. If the answer needs a tool, call it " +
                 "immediately in this response; otherwise answer the user's question " +
                 "directly and completely."
+
+        /**
+         * Per-response instruction for a news turn the model answered from the
+         * conversation instead of `get_news`. The digest is cached or already
+         * running, so the forced call returns the dated stories immediately.
+         */
+        const val NEWS_TURN_NUDGE =
+            "The user asked for the news and that answer was only a recap. Do not " +
+                "answer from conversation history. Call get_news now in this response " +
+                "and read its dated digest as the answer, keeping its dates and sources."
     }
 
     private data class PendingHandoff(
@@ -221,6 +240,19 @@ class RealtimeSession(
         val apiKey: String,
         val context: List<HandoffPrompt.Turn>,
     )
+
+    /** One composed digest, shared by every call that asks while it runs. */
+    private class NewsRun(
+        val calls: MutableList<NewsCall> = mutableListOf(),
+    )
+
+    private class NewsOutcome(
+        val result: Result<ReasoningResult>,
+        val reference: String?,
+        val today: LocalDate,
+    )
+
+    private data class NewsCall(val callId: String, val turn: Int)
 
     suspend fun start(config: SessionConfig, live: Boolean): Result<Unit> {
         cancelRecovery("starting a new session")
@@ -924,6 +956,8 @@ class RealtimeSession(
         toolOutputsSent = false
         turnUsedTool = false
         nudgedThisTurn = false
+        newsNudgedThisTurn = false
+        turnSerial++
         handledCalls.clear()
         transport?.setSpeakerMuted(!voice)
     }
@@ -964,7 +998,9 @@ class RealtimeSession(
                 if (!liveEnabled) return@withLock
                 AppLog.debug(LogCategory.SESSION, "Speech started (barge-in)")
                 cancelHandoff("barge-in")
-                cancelNews("barge-in")
+                // A news digest is not playback: the user talking over the
+                // acknowledgement must stop the audio, not the fetch. It keeps
+                // running and is cached for the next news turn.
                 cancelDrivingTools()
                 confirmedPhoneAction = false
                 cancelSpeculation("barge-in")
@@ -1115,6 +1151,20 @@ class RealtimeSession(
                 } else if (awaitingTools) {
                     _state.update { it.copy(status = LiveStatus.THINKING, speaking = false) }
                 } else if (completed &&
+                    config?.toolsJson?.contains("\"name\":\"${ToolDefinitions.NEWS_NAME}\"") == true &&
+                    HandoffRouter.needsNewsRetry(
+                        voiceTurn = currentTurnVoice,
+                        usedTool = turnUsedTool,
+                        alreadyRetried = newsNudgedThisTurn,
+                        transcript = transcript.lastOrNull { it.role == "user" }?.text.orEmpty(),
+                        newsAvailable = config?.news != null,
+                    )
+                ) {
+                    // A news turn answered from the conversation instead of the
+                    // digest: force one get_news call, which is served from the
+                    // warm cache, so a repeat ask cannot stay a vague recap.
+                    nudgeNews()
+                } else if (completed &&
                     !turnUsedTool &&
                     spoken.isNotEmpty() &&
                     TurnProgress.promisesAction(spoken)
@@ -1242,6 +1292,30 @@ class RealtimeSession(
      * per-response instruction; a second promise is reported to the user
      * instead of retried, so a broken model can never leave a silent turn.
      */
+    /**
+     * Forces one `get_news` call when a news turn was answered from the
+     * conversation. The digest is cached (or still running) by then, so the
+     * retry returns dated stories immediately instead of another recap.
+     */
+    private fun nudgeNews() {
+        newsNudgedThisTurn = true
+        val sent = transport?.send(
+            SessionPayloads.responseNudge(modalities(), NEWS_TURN_NUDGE),
+        ) == true
+        if (!sent) {
+            AppLog.warn(LogCategory.TOOLS, "News turn could not be retried", "")
+            _state.update {
+                it.copy(status = if (liveEnabled) LiveStatus.LISTENING else LiveStatus.IDLE)
+            }
+            return
+        }
+        armRetryTurn()
+        _state.update {
+            it.copy(status = LiveStatus.THINKING, speaking = false, speechActive = false)
+        }
+        AppLog.info(LogCategory.TOOLS, "News turn answered without get_news; asking again", "")
+    }
+
     private fun retryDeadTurn(spoken: String) {
         if (nudgedThisTurn) {
             AppLog.error(LogCategory.SESSION, "Turn ended on a promise twice", spoken.take(200))
@@ -1448,6 +1522,25 @@ class RealtimeSession(
             ?.takeIf { it.isNotBlank() }
             ?: transcript.lastOrNull { it.role == "user" }?.text
             ?: "Answer the user's last request."
+        // A news request has its own pipeline. The reasoning model has no live
+        // news source: its native search answered "I don't have access to
+        // real-time information" for exactly this task on AOQ, and that refusal
+        // was spoken as the answer. Service the call from the digest instead,
+        // whose dated items are usually already warm from the prefetch.
+        val hasNewsTool = config?.toolsJson?.contains("\"name\":\"${ToolDefinitions.NEWS_NAME}\"") == true
+        if (hasNewsTool && HandoffRouter.isNewsTask(task)) {
+            if (config?.news != null) {
+                AppLog.info(
+                    LogCategory.HANDOFF,
+                    "News task routed to the news digest",
+                    "task=${task.take(160)}",
+                )
+                startNewsDigest(event.callId, source = ToolDefinitions.HANDOFF_NAME)
+            } else {
+                replyToHandoff(event.callId, NewsPrompt.redirectToNews())
+            }
+            return
+        }
         val depth = handoffArgument(event.arguments, "depth") ?: "detailed"
         val context = transcript.toList()
         val apiKey = config?.apiKey.orEmpty()
@@ -1579,26 +1672,58 @@ class RealtimeSession(
      * mutex, like the handoff, so barge-in stays responsive.
      */
     private fun startNews(event: RealtimeEvent.FunctionCall) {
+        startNewsDigest(event.callId, ToolDefinitions.NEWS_NAME)
+    }
+
+    /**
+     * Runs the news pipeline for [callId]. [source] names the call that asked:
+     * `get_news` itself, or `deep_reasoning` when a news-shaped handoff task was
+     * routed here. Off the session mutex, like the handoff, so barge-in stays
+     * responsive.
+     */
+    private fun startNewsDigest(callId: String, source: String) {
         val news = config?.news
         val reasonerClient = reasoner
         val apiKey = config?.apiKey.orEmpty()
         val registry = tools
         val provider = config?.searchProvider ?: SearchProvider.EXA
-        if (newsJob?.isActive == true) {
-            replyToNews(
-                event.callId,
-                NewsPrompt.toolOutput("", "", LocalDate.now(), "A news request is already running."),
+        val today = LocalDate.now()
+
+        // A digest composed in the same window is the same answer: serve it
+        // instead of paying for another one.
+        digests.get(provider, today)?.let { cached ->
+            AppLog.info(
+                LogCategory.TOOLS,
+                "News digest served from cache",
+                "source=$source model=${cached.model}",
+            )
+            replyToNews(callId, NewsPrompt.toolOutput(cached.text, cached.model, cached.asOf))
+            return
+        }
+
+        // One digest at a time. A second call waits for the same result instead
+        // of failing with "already running" while the items are on their way.
+        val existing = newsRun
+        if (existing != null) {
+            existing.calls += NewsCall(callId, turnSerial)
+            AppLog.info(
+                LogCategory.TOOLS,
+                "News digest joined the running digest",
+                "source=$source calls=${existing.calls.size}",
             )
             return
         }
+
+        val run = NewsRun()
+        run.calls += NewsCall(callId, turnSerial)
+        newsRun = run
         newsCancelled = false
         AppLog.info(
             LogCategory.TOOLS,
             "News digest started",
-            "model=${news?.model?.resolvedModel ?: "none"}",
+            "source=$source model=${news?.model?.resolvedModel ?: "none"}",
         )
         newsJob = scope.launch {
-            val today = LocalDate.now()
             val reference = if (registry != null) {
                 runCatching { registry.newsReference(provider) }.getOrNull()
             } else {
@@ -1618,11 +1743,40 @@ class RealtimeSession(
             } else {
                 Result.failure(HandoffException("The news model is not configured."))
             }
+            result.onSuccess { digest ->
+                digests.put(
+                    provider,
+                    NewsDigestCache.Digest(digest.answer, digest.model, today),
+                )
+            }
+            val outcome = NewsOutcome(result, reference, today)
             if (!isActive) return@launch
             mutex.withLock {
-                finishNewsLocked(event.callId, news, result, reference, today)
+                if (newsRun === run) newsRun = null
+                newsJob = null
+                deliverNewsLocked(run, outcome)
             }
-            newsJob = null
+        }
+    }
+
+    /**
+     * Answers the calls that asked for a finished digest. A call whose turn has
+     * already ended (the user barged in, or asked something else) is not
+     * answered out of turn: the digest stays cached for the next news ask.
+     */
+    private fun deliverNewsLocked(run: NewsRun, outcome: NewsOutcome) {
+        val news = config?.news
+        val current = turnSerial
+        run.calls.forEach { call ->
+            if (call.turn != current) {
+                AppLog.info(
+                    LogCategory.TOOLS,
+                    "News digest kept for the next news turn",
+                    "call=${call.callId}",
+                )
+                return@forEach
+            }
+            finishNewsLocked(call.callId, news, outcome.result, outcome.reference, outcome.today)
         }
     }
 
@@ -1689,6 +1843,7 @@ class RealtimeSession(
         val job = newsJob ?: return
         newsCancelled = true
         newsJob = null
+        newsRun = null
         // Cancelling the job aborts its HTTP call too.
         job.cancel()
         AppLog.info(LogCategory.TOOLS, "News digest cancelled", reason)
@@ -1719,6 +1874,9 @@ class RealtimeSession(
         val reasonerClient = reasoner ?: return
         if (!currentTurnVoice) return
         if (handoffJob?.isActive == true || speculativeJob?.isActive == true) return
+        // A news turn is answered by the digest; warming a reasoning call for it
+        // would only spend tokens on a model that has no live news source.
+        if (HandoffRouter.isNewsTask(text)) return
         if (!HandoffRouter.shouldSpeculate(text, handoff)) return
         val deferred = speculation.start(text) ?: return
         val apiKey = config?.apiKey.orEmpty()

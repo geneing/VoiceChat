@@ -86,4 +86,19 @@ object NewsPrompt {
                 )
             }
         }.toString()
+
+    /**
+     * Answer to a handoff that asked for news when no digest model is
+     * configured. It sends the model back to the tool that owns news instead of
+     * letting it refuse from memory.
+     */
+    fun redirectToNews(): String = buildJsonObject {
+        put("ok", false)
+        put("redirect", "get_news")
+        put(
+            "hint",
+            "This is a news request. Call get_news now and answer from its digest. " +
+                "Never answer news from memory and never say you cannot access it.",
+        )
+    }.toString()
 }

@@ -364,12 +364,19 @@ Function calling: tool results go back as
   model writes one speak-ready digest (`NewsPrompt`: most impactful world news
   in 5-6 sentences, US/world markets with bonds and technology trends in 5-6
   sentences, then 2-3 AI paragraphs) that the realtime model only reads out.
-  This is the fallback when the configured reasoning model lacks native search.
-  For supported reasoning models, built-in search is preferred instead.
+  This is the only news path, for every configured reasoning model: even when
+  the reasoning model advertises native search, the session instructions send
+  news to `get_news` and a news-shaped `deep_reasoning` task is serviced from
+  this digest instead of the reasoner (see "Model handoff"). Measured on AOQ
+  (2026-12-06): with the reasoner preferred for news, the model handed the news
+  turn to `deep_reasoning`, the reasoning call answered "I don't have access to
+  real-time information" and that refusal was spoken, while all three warmed
+  news sections sat unused.
   Every call is billed through `billReasoning`; a digest failure falls back to
   handing the raw dated items to the realtime model, so news still answers.
-  Sections are cached for 10 minutes, fetched at most once at a time (prefetch
-  and tool call share the query) and warmed from a news-like transcript. Do not stage this into one call per
+  Sections are cached for 10 minutes under `provider:section` (world, markets,
+  ai), fetched at most once at a time (prefetch and tool call share the query)
+  and warmed from a news-like transcript. Do not stage this into one call per
   section: three tool calls in a turn produced garbled audio and no earlier
   speech.
 - `web_search` still covers everything that is not news (prices, products,
@@ -455,6 +462,20 @@ Escalation has three triggers and one engine:
    model then calls `deep_reasoning` for the same question, that call is awaited
    (often already finished); otherwise it is dropped at `response.done`, on
    barge-in, live-mode off, interrupt, stop, shutdown or reconnect.
+
+**A news task never reaches the reasoner.** `deep_reasoning` is for reasoning,
+not for live facts: the configured text model has no usable live news source of
+its own. `RealtimeSession.startHandoff` therefore checks
+`HandoffRouter.isNewsTask(task)` before it starts any reasoning call; a news
+request is answered from the same `get_news` digest pipeline (the
+`provider:section` cache is usually already warm from the prefetch), and the
+call's `function_call_output` is `NewsPrompt.toolOutput`, so the realtime model
+reads dated stories instead of a refusal. `startSpeculation` skips news
+transcripts for the same reason, and with no digest model the call returns
+`NewsPrompt.redirectToNews()`, which tells the model to call `get_news` rather
+than answer from memory. The classifier excludes code and maths tasks that
+merely mention news (a function that fetches it, a proof about it), and a tutor
+session without the `get_news` tool keeps the plain handoff.
 
 Handoff runs off the session mutex and reports through
 `SessionListener.onHandoff` (chat card + snackbar on failure) and `onUsage`.

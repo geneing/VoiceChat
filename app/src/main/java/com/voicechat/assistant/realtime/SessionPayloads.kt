@@ -141,7 +141,13 @@ object SessionPayloads {
                 )
             }
             val reasoningSearch = config.handoff?.let { it.nativeWebSearch && it.modelInfo.supportsNativeSearch } == true
-            if (!reasoningSearch && config.toolsJson?.contains("\"name\":\"get_news\"") == true) {
+            val newsTool = config.toolsJson?.contains("\"name\":\"get_news\"") == true
+            val handoffTool = config.toolsJson?.contains("\"name\":\"deep_reasoning\"") == true
+            // News always goes through get_news, even when the reasoner claims
+            // native search: a news task handed to the reasoner on AOQ came back
+            // as "I don't have access to real-time information", which was then
+            // spoken, while the app's own dated news items sat unused.
+            if (newsTool) {
                 val hasWebSearch = config.toolsJson.contains("\"name\":\"web_search\"")
                 append(
                     "\n\nNews: call get_news once for any request about the news, " +
@@ -154,7 +160,9 @@ object SessionPayloads {
                         "the digest says a section was empty. The digest takes several " +
                         "seconds, so put one short spoken opener in the same response as " +
                         "the call (\"let me check today's news\") instead of leaving the " +
-                        "user in silence.",
+                        "user in silence." +
+                        (if (handoffTool) " Never route a news request to deep_reasoning: " +
+                            "it has no live news source." else ""),
                 )
             }
             if (!reasoningSearch && config.toolsJson?.contains("\"name\":\"web_search\"") == true) {
@@ -188,6 +196,8 @@ object SessionPayloads {
                         "comparing options, or a long document — call deep_reasoning " +
                         "with a self-contained task description before you answer. " +
                         (if (reasoningSearch) "Use it for current facts as well. " else "Do not call it for weather or current facts (search for those). ") +
+                        (if (newsTool) "News, headlines and the market are never its job: " +
+                            "call get_news for those. " else "") +
                         "Do not call it for small talk or anything you can answer " +
                         "confidently in one step. One short spoken sentence such as " +
                         "\"let me work that through\" is fine while it runs. When the " +
@@ -200,8 +210,10 @@ object SessionPayloads {
                         "deep reasoning was unavailable.",
                 )
                 if (reasoningSearch) append(
-                    "\n\nFor current information, news, web search and fetching, prefer " +
-                        "deep_reasoning: its configured model has built-in web search. " +
+                    "\n\nFor current information other than news, web search and " +
+                        "fetching, prefer deep_reasoning: its configured model has " +
+                        "built-in web search. For news, headlines or the market, call " +
+                        "get_news instead. " +
                         "Include the exact question and relevant context in its task. " +
                         "Use location, weather, navigation or other device-specific tools when needed. " +
                         "If the reasoning call fails, use the available search tools as a fallback. " +

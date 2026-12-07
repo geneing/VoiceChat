@@ -263,6 +263,23 @@ class SessionPayloadsTest {
     }
 
     @Test
+    fun `news stays with get_news when the reasoner has native search`() {
+        val json = SessionPayloads.sessionUpdate(
+            config.copy(
+                toolsJson = ToolDefinitions.json(includeWebSearch = true, includeHandoff = true),
+                handoff = HandoffConfig(model = "qwen3.8-flash", nativeWebSearch = true),
+            ),
+        )
+        // The instruction the model actually saw on AOQ before the fix: it was
+        // told to prefer the reasoner for news, and answered from memory.
+        assertTrue(json.contains("call get_news once for any request about the news"))
+        assertTrue(json.contains("Never route a news request to deep_reasoning"))
+        assertTrue(json.contains("News, headlines and the market are never its job"))
+        assertTrue(json.contains("For current information other than news"))
+        assertTrue(!json.contains("For current information, news, web search"))
+    }
+
+    @Test
     fun `handoff tool and instruction stay out when disabled`() {
         val json = SessionPayloads.sessionUpdate(
             config.copy(toolsJson = ToolDefinitions.json(includeWebSearch = true)),

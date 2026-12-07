@@ -115,4 +115,112 @@ class HandoffRouterTest {
         assertFalse(HandoffRouter.shouldSpeculate(hard, null))
         assertFalse(HandoffRouter.shouldSpeculate("what is the weather like", config))
     }
+
+    @Test
+    fun `a news-shaped deep reasoning task belongs to the news pipeline`() {
+        assertTrue(HandoffRouter.isNewsTask("What's the news today?"))
+        assertTrue(
+            HandoffRouter.isNewsTask(
+                "Get today's news digest for Sunday, December 6, 2026: the most impactful " +
+                    "world news, the most impactful US and world market news (indices, " +
+                    "bonds, technology and trends), and AI news (papers discussed on " +
+                    "Reddit, model releases, open-source models).",
+            ),
+        )
+        assertTrue(HandoffRouter.isNewsTask("Give me the headlines and the market wrap."))
+    }
+
+    @Test
+    fun `maths and code stay with the reasoner even when they mention news`() {
+        assertFalse(
+            HandoffRouter.isNewsTask(
+                "Prove that the square root of 2 is irrational, step by step.",
+            ),
+        )
+        assertFalse(
+            HandoffRouter.isNewsTask(
+                "Write a Kotlin function that fetches the news and prints the headlines.",
+            ),
+        )
+        assertFalse(HandoffRouter.isNewsTask("Refactor the trading dashboard module."))
+    }
+
+    @Test
+    fun `a news task is answered by the digest the pipeline built`() {
+        assertTrue(HandoffRouter.isNewsTask("What's the news today?"))
+        val digest = NewsPrompt.toolOutput(
+            "World: a dated story. Markets: the S&P 500 moved.",
+            "qwen3.8-flash",
+            java.time.LocalDate.of(2026, 12, 6),
+        )
+        assertTrue(digest.contains("\"ok\":true"))
+        assertTrue(digest.contains("World: a dated story."))
+        assertTrue(digest.contains("lead with the world news"))
+    }
+
+    @Test
+    fun `a news handoff without a digest model is sent back to get_news`() {
+        val output = NewsPrompt.redirectToNews()
+        assertTrue(output.contains("\"redirect\":\"get_news\""))
+        assertTrue(output.contains("Call get_news"))
+        assertFalse(output.contains("I don't have access"))
+    }
+
+    @Test
+    fun `a voice news turn that skipped the tool is retried once`() {
+        assertTrue(
+            HandoffRouter.needsNewsRetry(
+                voiceTurn = true,
+                usedTool = false,
+                alreadyRetried = false,
+                transcript = "What's the news today?",
+                newsAvailable = true,
+            ),
+        )
+        assertFalse(
+            HandoffRouter.needsNewsRetry(
+                voiceTurn = true,
+                usedTool = false,
+                alreadyRetried = true,
+                transcript = "What's the news today?",
+                newsAvailable = true,
+            ),
+        )
+        assertFalse(
+            HandoffRouter.needsNewsRetry(
+                voiceTurn = false,
+                usedTool = false,
+                alreadyRetried = false,
+                transcript = "What's the news today?",
+                newsAvailable = true,
+            ),
+        )
+        assertFalse(
+            HandoffRouter.needsNewsRetry(
+                voiceTurn = true,
+                usedTool = true,
+                alreadyRetried = false,
+                transcript = "What's the news today?",
+                newsAvailable = true,
+            ),
+        )
+        assertFalse(
+            HandoffRouter.needsNewsRetry(
+                voiceTurn = true,
+                usedTool = false,
+                alreadyRetried = false,
+                transcript = "Tell me a joke about cats",
+                newsAvailable = true,
+            ),
+        )
+        assertFalse(
+            HandoffRouter.needsNewsRetry(
+                voiceTurn = true,
+                usedTool = false,
+                alreadyRetried = false,
+                transcript = "What's the news today?",
+                newsAvailable = false,
+            ),
+        )
+    }
 }

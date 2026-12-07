@@ -33,6 +33,19 @@ object HandoffRouter {
             "hello|hi|hey|thanks|thank you|who are you|how are you|good morning)\\b",
     )
 
+    /**
+     * A task that asks for the news. The reasoner has no live news source of its
+     * own — measured on AOQ, a news task sent there came back as "I don't have
+     * access to real-time information" and that refusal was spoken — so such a
+     * task belongs to the app's `get_news` digest, whose dated items are usually
+     * already warm.
+     */
+    private val NEWS_TASK = Regex(
+        "\\b(news|headlines?|breaking|top stories|current events|what'?s happening|" +
+            "market wrap|market report|market update|stock market|world events)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun shouldEscalate(
         text: String,
         config: HandoffConfig?,
@@ -51,6 +64,37 @@ object HandoffRouter {
     fun shouldSpeculate(text: String, config: HandoffConfig?): Boolean {
         if (config == null || !config.speculativeVoice) return false
         return score(text) >= THRESHOLD
+    }
+
+    /**
+     * A `deep_reasoning` task that is really a news request: it must be answered
+     * from the news digest, never from the reasoning model's memory. A hard
+     * technical request that merely mentions news (a function that fetches it,
+     * a maths proof about it) is still reasoning work.
+     */
+    fun isNewsTask(task: String): Boolean {
+        val text = task.trim()
+        if (text.isEmpty()) return false
+        val lower = text.lowercase()
+        if (CODE.containsMatchIn(lower) || MATH.containsMatchIn(lower)) return false
+        return NEWS_TASK.containsMatchIn(lower)
+    }
+
+    /**
+     * A voice news turn that ended without calling a tool: the realtime model
+     * answered from the conversation ("I just told you") instead of fetching
+     * the digest. It gets one corrective response; without it a repeat ask
+     * never re-enters the news path.
+     */
+    fun needsNewsRetry(
+        voiceTurn: Boolean,
+        usedTool: Boolean,
+        alreadyRetried: Boolean,
+        transcript: String,
+        newsAvailable: Boolean,
+    ): Boolean {
+        if (!voiceTurn || usedTool || alreadyRetried || !newsAvailable) return false
+        return isNewsTask(transcript)
     }
 
     fun score(text: String, documentAttached: Boolean = false): Int {
