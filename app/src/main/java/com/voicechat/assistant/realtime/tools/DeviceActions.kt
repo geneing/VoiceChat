@@ -30,8 +30,10 @@ internal class DeviceActions(private val context: Context) {
             put("ok", true)
             put("status", "confirmation_required")
             put("recipient", name)
+            put("number_hint", number.takeLast(4).padStart(4, '•'))
             message?.let { put("message", it) }
-            put("next", if (message == null) "Ask: Call $name? Say 'confirm call'." else
+            put("next", if (message == null)
+                "Ask: Call $name, number ending ${number.takeLast(4)}? Say 'confirm call'." else
                 "Read back the exact message and recipient. Ask the user to say 'open WhatsApp draft' when parked.")
         }.toString()
     }
@@ -114,18 +116,33 @@ internal class DeviceActions(private val context: Context) {
     suspend fun navigate(destination: String): String {
         if (destination.isBlank()) return toolError("A destination is required.")
         val url = TripTools.mapsUrl(destination)
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage("com.google.android.apps.maps")
-        if (!launch(intent)) return toolError("Google Maps couldn't open the driving directions.")
+        if (launch(Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(GOOGLE_MAPS))) {
+            return buildJsonObject {
+                put("ok", true)
+                put("status", "maps_opened")
+                put("detail", "Google Maps is navigating to $destination.")
+                put("url", url)
+            }.toString()
+        }
+        // Google Maps may be missing or refuse the directions link. "Work" and
+        // other saved labels are resolved by the maps app itself, so hand the
+        // destination to any app that handles a geo: query instead of failing.
+        val fallback = Uri.parse("geo:0,0?q=${Uri.encode(destination)}")
+        if (!launch(Intent(Intent.ACTION_VIEW, fallback))) {
+            return toolError("No maps app could open directions to $destination.")
+        }
         return buildJsonObject {
             put("ok", true)
-            put("status", "maps_opened")
-            put("url", url)
+            put("status", "maps_fallback")
+            put("detail", "Opened directions to $destination in the available maps app.")
+            put("url", fallback.toString())
         }.toString()
     }
 
     suspend fun pocketCasts(args: JsonObject): String {
-        val action = args.string("action")
         val query = args.string("query").take(200)
+        val action = resolvePocketCastsAction(args.string("action"), query)
+            ?: return toolError("Unknown Pocket Casts action.")
         if (action == "open") {
             val intent = context.packageManager.getLaunchIntentForPackage(POCKET_CASTS)
             if (intent == null || !launch(intent)) return toolError("Pocket Casts couldn't open.")
@@ -189,5 +206,6 @@ internal class DeviceActions(private val context: Context) {
     companion object {
         private const val POCKET_CASTS = "au.com.shiftyjelly.pocketcasts"
         private const val WHATSAPP = "com.whatsapp"
+        private const val GOOGLE_MAPS = "com.google.android.apps.maps"
     }
 }

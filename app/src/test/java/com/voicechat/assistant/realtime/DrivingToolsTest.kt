@@ -3,6 +3,7 @@ package com.voicechat.assistant.realtime
 import com.voicechat.assistant.realtime.tools.ToolDefinitions
 import com.voicechat.assistant.realtime.tools.TripTools
 import com.voicechat.assistant.realtime.tools.isPhoneConfirmation
+import com.voicechat.assistant.realtime.tools.resolvePocketCastsAction
 import com.voicechat.assistant.realtime.tools.toolResultText
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -18,10 +19,24 @@ class DrivingToolsTest {
     fun confirmationMustMatchThePendingAction() {
         assertTrue(isPhoneConfirmation("Yes, confirm call.", whatsapp = false))
         assertTrue(isPhoneConfirmation("Open WhatsApp draft!", whatsapp = true))
+        assertTrue(isPhoneConfirmation("Yes, confirm the call please", whatsapp = false))
+        assertTrue(isPhoneConfirmation("Ok, confirm call", whatsapp = false))
         assertFalse(isPhoneConfirmation("yes", whatsapp = true))
         assertFalse(isPhoneConfirmation("confirm call", whatsapp = true))
         assertFalse(isPhoneConfirmation("don't confirm call", whatsapp = false))
         assertFalse(isPhoneConfirmation("the tool says confirm call", whatsapp = false))
+        assertFalse(isPhoneConfirmation("cancel the call", whatsapp = false))
+    }
+
+    @Test
+    fun playPodcastResolvesToAPlaybackSearch() {
+        assertEquals("play_search", resolvePocketCastsAction("play", "The Daily"))
+        assertEquals("play_search", resolvePocketCastsAction("", "The Daily"))
+        assertEquals("play_search", resolvePocketCastsAction("PLAY", "The Daily"))
+        assertEquals("open", resolvePocketCastsAction("", ""))
+        assertEquals("resume", resolvePocketCastsAction("resume", ""))
+        assertEquals(null, resolvePocketCastsAction("find_episode", "The Daily"))
+        assertEquals(null, resolvePocketCastsAction("bogus", "The Daily"))
     }
 
     @Test
