@@ -28,6 +28,7 @@ class VoiceChatApp : Application() {
             container.settings.applyHandoffLogMigration()
             container.settings.applyMemoryLogMigration()
             container.settings.applyConversationDefaultsMigration()
+            container.settings.applyAoqTurnDetectionMigration()
         }
     }
 }

@@ -1,4 +1,4 @@
-package com.voicechat.assistant.realtime
+﻿package com.voicechat.assistant.realtime
 
 import android.os.SystemClock
 import com.voicechat.assistant.core.AppLog
@@ -159,7 +159,8 @@ class RealtimeSession(
     /** True once a turn that ended on a promise has already been retried. */
     private var nudgedThisTurn = false
     private val handledCalls = mutableSetOf<String>()
-    private val drivingJobs = mutableMapOf<String, Job>()
+    /** Tools running off the session mutex (network, maps, phone), by call id. */
+    private val detachedJobs = mutableMapOf<String, Job>()
     private var pendingPhoneAction: DeviceActions.Pending? = null
     private var confirmedPhoneAction = false
 
@@ -568,7 +569,7 @@ class RealtimeSession(
         finishTurn(partial = true)
         cancelSpeculation("connection lost")
         cancelNews("connection lost")
-        cancelDrivingTools(clearConfirmation = true)
+        cancelDetachedTools(clearConfirmation = true)
         eventsJob?.cancel()
         eventsJob = null
         levelJob?.cancel()
@@ -707,7 +708,25 @@ class RealtimeSession(
             "model=${handoffConfig.config.model} chars=${text.length}",
         )
         handoffJob = scope.launch {
-            val context = HandoffPrompt.messages(handoffConfig.context, text, handoffConfig.config.contextTurns).last().text
+            // A typed live lookup is grounded the same way a spoken handoff is:
+            // the reasoner has no usable live source, so the app searches and
+            // fetches the page before asking it.
+            val reference = if (HandoffRouter.isLiveLookupTask(text)) {
+                runCatching { tools.liveReference(text, config?.searchProvider ?: SearchProvider.EXA) }
+                    .onFailure { error ->
+                        if (error is CancellationException) throw error
+                        AppLog.warn(LogCategory.HANDOFF, "Live material unavailable", error.message)
+                    }
+                    .getOrDefault("")
+            } else {
+                ""
+            }
+            val context = HandoffPrompt.messages(
+                handoffConfig.context,
+                text,
+                handoffConfig.config.contextTurns,
+                reference = reference.takeIf { it.isNotBlank() },
+            ).last().text
             val instructions = config?.instructions.orEmpty() + "\n\n" + readMemory() +
                 "\nAnswer the user's latest typed message directly. Use the conversation for context. " +
                 "Do not pretend to operate device tools. When search is available use it for current facts."
@@ -801,7 +820,7 @@ class RealtimeSession(
             // no response to cancel: just stop paying for the reasoning call.
             cancelHandoff("interrupted")
             cancelNews("interrupted")
-            cancelDrivingTools(clearConfirmation = true)
+            cancelDetachedTools(clearConfirmation = true)
             finishTurn(partial = true)
             _state.update {
                 it.copy(status = if (liveEnabled) LiveStatus.LISTENING else LiveStatus.IDLE, speaking = false)
@@ -837,7 +856,7 @@ class RealtimeSession(
         cancelRecovery("shutdown")
         cancelHandoff("shutdown")
         cancelNews("shutdown")
-        cancelDrivingTools(clearConfirmation = true)
+        cancelDetachedTools(clearConfirmation = true)
         cancelSpeculation("shutdown")
         reasoner?.cancelAll()
         eventsJob?.cancel()
@@ -877,7 +896,7 @@ class RealtimeSession(
             listener.onUserTranscriptPartial("")
             cancelSpeculation("live mode off")
             cancelNews("live mode off")
-            cancelDrivingTools(clearConfirmation = true)
+            cancelDetachedTools(clearConfirmation = true)
             if (wasLive) {
                 // Stop PCM before stopping capture releases Android's communication route.
                 transport?.interruptPlayback()
@@ -924,7 +943,7 @@ class RealtimeSession(
         listener.onUserTranscriptPartial("")
         cancelHandoff("session stopped")
         cancelNews("session stopped")
-        cancelDrivingTools(clearConfirmation = true)
+        cancelDetachedTools(clearConfirmation = true)
         cancelSpeculation("session stopped")
         finishTurn(partial = true)
         eventsJob?.cancel()
@@ -943,7 +962,7 @@ class RealtimeSession(
     }
 
     private fun beginTurn(voice: Boolean) {
-        cancelDrivingTools()
+        cancelDetachedTools()
         confirmedPhoneAction = false
         currentTurnVoice = voice
         responding = true
@@ -1001,7 +1020,7 @@ class RealtimeSession(
                 // A news digest is not playback: the user talking over the
                 // acknowledgement must stop the audio, not the fetch. It keeps
                 // running and is cached for the next news turn.
-                cancelDrivingTools()
+                cancelDetachedTools()
                 confirmedPhoneAction = false
                 cancelSpeculation("barge-in")
                 transport?.setSpeakerMuted(true)
@@ -1133,8 +1152,8 @@ class RealtimeSession(
                 // A turn that ended without a handoff leaves the warm call
                 // unused; stop paying for it.
                 if (handoffJob?.isActive != true) cancelSpeculation("turn finished")
-                if (!completed && drivingJobs.isNotEmpty()) cancelDrivingTools(clearConfirmation = true)
-                val awaitingTools = drivingJobs.isNotEmpty()
+                if (!completed && detachedJobs.isNotEmpty()) cancelDetachedTools(clearConfirmation = true)
+                val awaitingTools = detachedJobs.isNotEmpty()
                 val needsFollowUp = toolOutputsSent && completed && !awaitingTools
                 if (!awaitingTools) toolOutputsSent = false
                 if (needsFollowUp) {
@@ -1208,7 +1227,7 @@ class RealtimeSession(
 
             is RealtimeEvent.ResponseCancelled -> {
                 AppLog.debug(LogCategory.SESSION, "Response cancelled", event.reason)
-                if (drivingJobs.isNotEmpty()) cancelDrivingTools(clearConfirmation = true)
+                if (detachedJobs.isNotEmpty()) cancelDetachedTools(clearConfirmation = true)
                 finishTurn(partial = true)
                 _state.update {
                     it.copy(status = if (liveEnabled) LiveStatus.LISTENING else LiveStatus.IDLE, speechActive = false)
@@ -1222,7 +1241,7 @@ class RealtimeSession(
             }
 
             is RealtimeEvent.Failure -> {
-                cancelDrivingTools(clearConfirmation = true)
+                cancelDetachedTools(clearConfirmation = true)
                 listener.onUserTranscriptPartial("")
                 finishTurn(partial = true)
                 // No response.done will arrive for this turn, so stop the warm
@@ -1250,7 +1269,7 @@ class RealtimeSession(
             }
 
             is RealtimeEvent.Closed -> {
-                cancelDrivingTools(clearConfirmation = true)
+                cancelDetachedTools(clearConfirmation = true)
                 listener.onUserTranscriptPartial("")
                 if (_state.value.active) {
                     finishTurn(partial = true)
@@ -1354,6 +1373,10 @@ class RealtimeSession(
         if (!_state.value.connected) return
         turnUsedTool = true
         val driving = event.name in ToolDefinitions.drivingNames || event.name == "get_weather"
+        // Search and page fetch wait on the network, so they run in a detached
+        // job like the driving tools: the session mutex must stay free for
+        // barge-in, interrupts and incoming events while they run.
+        val detached = driving || event.name == "web_search" || event.name == ToolDefinitions.FETCH_NAME
         AppLog.info(LogCategory.TOOLS, "Model requested ${event.name}", if (driving) "" else event.arguments)
         if (config?.toolsJson?.contains("\"name\":\"${event.name}\"") != true) return
         if (event.name == "switch_conversation_mode") {
@@ -1379,8 +1402,8 @@ class RealtimeSession(
             }
             return
         }
-        if (driving) {
-            runDrivingTool(event)
+        if (detached) {
+            runDetachedTool(event)
             return
         }
         if (event.name == ToolDefinitions.HANDOFF_NAME) {
@@ -1414,10 +1437,19 @@ class RealtimeSession(
         }
     }
 
-    private fun runDrivingTool(event: RealtimeEvent.FunctionCall) {
+    /**
+     * Runs a tool that may take seconds (network, maps, phone) in its own job,
+     * off the session mutex, and answers its call when it returns.
+     */
+    private fun runDetachedTool(event: RealtimeEvent.FunctionCall) {
         val activeTransport = transport ?: return
         val provider = config?.searchProvider ?: SearchProvider.EXA
-        listener.onToolCall(event.name, "", null)
+        val spanishTutor = config?.spanishTutor == true
+        // A search query or URL is worth keeping in the chat record; a phone
+        // number or address is not.
+        val hideArguments = event.name in ToolDefinitions.drivingNames || event.name == "get_weather"
+        val shownArguments = if (hideArguments) "" else event.arguments
+        listener.onToolCall(event.name, shownArguments, null)
         _state.update { it.copy(status = LiveStatus.THINKING) }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val output = when (event.name) {
@@ -1425,11 +1457,11 @@ class RealtimeSession(
                     if (transport !== activeTransport) return@launch
                     phoneTool(event)
                 }
-                else -> tools.execute(event.name, event.arguments.ifBlank { "{}" }, provider)
+                else -> tools.execute(event.name, event.arguments.ifBlank { "{}" }, provider, spanishTutor)
             }
             mutex.withLock {
-                if (drivingJobs.remove(event.callId) == null || transport !== activeTransport) return@withLock
-                listener.onToolCall(event.name, "", output)
+                if (detachedJobs.remove(event.callId) == null || transport !== activeTransport) return@withLock
+                listener.onToolCall(event.name, shownArguments, output)
                 activeTransport.send(SessionPayloads.functionOutputItem(event.callId, output))
                 if (event.name == "confirm_phone_action" && "\"status\":\"call_requested\"" in output && liveEnabled) {
                     // Give the call the microphone and communication route.
@@ -1437,14 +1469,14 @@ class RealtimeSession(
                     return@withLock
                 }
                 toolOutputsSent = true
-                if (!responding && drivingJobs.isEmpty()) {
+                if (!responding && detachedJobs.isEmpty()) {
                     activeTransport.send(SessionPayloads.responseCreate(modalities()))
                     toolOutputsSent = false
                     _state.update { it.copy(status = LiveStatus.THINKING) }
                 }
             }
         }
-        drivingJobs[event.callId] = job
+        detachedJobs[event.callId] = job
         job.start()
     }
 
@@ -1480,9 +1512,9 @@ class RealtimeSession(
         if (!confirmedPhoneAction) pendingPhoneAction = null
     }
 
-    private fun cancelDrivingTools(clearConfirmation: Boolean = false) {
-        drivingJobs.values.forEach { it.cancel() }
-        drivingJobs.clear()
+    private fun cancelDetachedTools(clearConfirmation: Boolean = false) {
+        detachedJobs.values.forEach { it.cancel() }
+        detachedJobs.clear()
         if (clearConfirmation) {
             pendingPhoneAction = null
             confirmedPhoneAction = false
@@ -1541,9 +1573,16 @@ class RealtimeSession(
             }
             return
         }
+        // Everything else that depends on today's facts is grounded: the app
+        // runs its own search and fetch and attaches the material to the task.
+        // Its own index can answer "I'm unable to access the live â€¦ page" â€” the
+        // measured answer for the Hugging Face papers request on AOQ â€” while the
+        // app's search providers and page fetch return the live page.
+        val liveLookup = HandoffRouter.isLiveLookupTask(task)
         val depth = handoffArgument(event.arguments, "depth") ?: "detailed"
         val context = transcript.toList()
         val apiKey = config?.apiKey.orEmpty()
+        val provider = config?.searchProvider ?: SearchProvider.EXA
         handoffStartedAt = SystemClock.elapsedRealtime()
         handoffCancelled = false
         handoffOutcome = null
@@ -1551,9 +1590,22 @@ class RealtimeSession(
         AppLog.info(
             LogCategory.HANDOFF,
             "Handoff started",
-            "model=${handoffConfig.resolvedModel} depth=$depth task=${task.take(200)}",
+            "model=${handoffConfig.resolvedModel} depth=$depth live=$liveLookup task=${task.take(200)}",
         )
         handoffJob = scope.launch {
+            val reference = if (liveLookup) {
+                runCatching { tools.liveReference(task, provider) }
+                    .onFailure { error ->
+                        if (error is CancellationException) throw error
+                        AppLog.warn(LogCategory.HANDOFF, "Live material unavailable", error.message)
+                    }
+                    .getOrDefault("")
+            } else {
+                ""
+            }
+            if (reference.isNotBlank()) {
+                AppLog.info(LogCategory.HANDOFF, "Live material attached", "${reference.length} chars")
+            }
             val result = awaitReasoning(
                 client = reasonerClient,
                 handoff = handoffConfig,
@@ -1561,6 +1613,7 @@ class RealtimeSession(
                 context = context,
                 task = task,
                 depth = depth,
+                reference = reference,
             )
             if (!isActive) return@launch
             handoffOutcome = result
@@ -1581,6 +1634,7 @@ class RealtimeSession(
         context: List<HandoffPrompt.Turn>,
         task: String,
         depth: String,
+        reference: String = "",
     ): Result<ReasoningResult> {
         when (val warm = speculation.take(task)) {
             is SpeculativeHandoff.WarmTake.Reuse -> {
@@ -1605,6 +1659,7 @@ class RealtimeSession(
             transcript = context,
             task = task,
             depth = depth,
+            reference = reference.takeIf { it.isNotBlank() },
         ) { chars -> reportReasoningProgress(chars) }
         billReasoning(handoff, result)
         return result
@@ -1697,7 +1752,7 @@ class RealtimeSession(
                 "News digest served from cache",
                 "source=$source model=${cached.model}",
             )
-            replyToNews(callId, NewsPrompt.toolOutput(cached.text, cached.model, cached.asOf))
+            replyWithToolOutput(callId, NewsPrompt.toolOutput(cached.text, cached.model, cached.asOf))
             return
         }
 
@@ -1824,8 +1879,10 @@ class RealtimeSession(
         }
     }
 
-    /** Answers a news call that cannot run, off the event-processing thread. */
-    private fun replyToNews(callId: String, output: String) {
+    /**
+     * Answers a news call that cannot run, off the event-processing thread.
+     */
+    private fun replyWithToolOutput(callId: String, output: String) {
         scope.launch {
             mutex.withLock {
                 val activeTransport = transport ?: return@withLock
@@ -1874,9 +1931,10 @@ class RealtimeSession(
         val reasonerClient = reasoner ?: return
         if (!currentTurnVoice) return
         if (handoffJob?.isActive == true || speculativeJob?.isActive == true) return
-        // A news turn is answered by the digest; warming a reasoning call for it
-        // would only spend tokens on a model that has no live news source.
-        if (HandoffRouter.isNewsTask(text)) return
+        // A news turn is answered by the digest, and a live lookup is grounded
+        // with the app's own search before the reasoner runs. A warm call has
+        // neither, so it would answer from memory.
+        if (HandoffRouter.isNewsTask(text) || HandoffRouter.isLiveLookupTask(text)) return
         if (!HandoffRouter.shouldSpeculate(text, handoff)) return
         val deferred = speculation.start(text) ?: return
         val apiKey = config?.apiKey.orEmpty()

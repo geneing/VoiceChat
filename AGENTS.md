@@ -42,6 +42,10 @@ The goal specification lives in `GOAL.md`. Treat it as the product contract.
    If the limit is reached, it plays the contiguous queued prefix and drops
    the rest of that response. Audio logs record received and queued durations
    at response completion and flag truncation.
+   AOQ relies on this being safe: it runs in VoIP/SCO communication mode with
+   echo cancellation (see "Audio routing"), so the microphone does not hear the
+   assistant and a `speech_started` is the user. Never weaken barge-in to work
+   around echo; fix the audio mode instead.
 6. **Voice mode starts only from the sound-wave button.** Sending a typed
    message while live stops the microphone first (`applyLiveMode(false)`), so
    text turns never leave a hot mic. Do not start capture from the composer's
@@ -247,6 +251,34 @@ the current date ("Today is …"), because the models have no clock of their own
 and the vendor ignores every server-side `speech_rate` option — the pace comes
 from the prompt, not from the client (see "Speech speed").
 
+Turn-taking knobs, measured against the live API (2026-12-09) because the two
+2026-12-07 AOQ reports showed 37–55 s stretches where audio streamed (the server
+clock in `audio_start_ms` tracked wall time, `pubBytes` grew, rtt 30–50 ms, no
+error, no reconnect) and the server never emitted `speech_started`, so short
+answers were silently ignored:
+
+- The semantic detectors take a patience hint, `eagerness`
+  (`auto`/`low`/`medium`/`high`, Settings → "Semantic turn patience",
+  `AppSettings.eagerness` → `SessionConfig.eagerness`). It is the only
+  turn-taking field they understand beyond the acoustic ones, and it is a hint:
+  the API accepts every value (even `"bogus"`, and unknown fields are ignored),
+  never rejects the update, and does not echo it in `session.updated`. So expose
+  it, but never treat it as the fix for a missed turn, and never rely on the
+  update being rejected to detect a mistake.
+- `threshold`, `silence_duration_ms` and `prefix_padding_ms` are echoed for both
+  `server_vad` and `semantic_vad`, yet the same 5 s clip streamed at threshold
+  0.05 and at 0.99 (and at −22 dB) produced identical `speech_started` /
+  `speech_stopped` boundaries on `qwen3.8-omni-flash-realtime`. No measurable
+  effect was found for the sliders on that model, so tuning them is not the fix
+  for a missed short answer.
+  `smart_turn`/`smart_turn_v2` still get no acoustic fields at all.
+- **AOQ therefore opens with `server_vad`.** `ModelInfo.aoqDefaultTurnDetection`
+  (Omni: `server_vad`) is applied by `SettingsRepository.applyAoqTurnDetectionMigration`
+  for an install already on AOQ, and by `AppViewModel.updateSettings` whenever the
+  transport is switched to AOQ while the stored detector is still the previous
+  transport's default. A detector the user picked is never overwritten, and
+  WebSocket/WebRTC keep the model default (`semantic_vad` for Omni).
+
 The default system prompt and the "Prompt preset" picker are data, not code:
 they ship as `app/src/main/assets/prompts.json` (`version`, `default`,
 `presets`, `knownDefaults`) and are read by `core/PromptCatalog`. A preset
@@ -379,12 +411,27 @@ Function calling: tool results go back as
   and warmed from a news-like transcript. Do not stage this into one call per
   section: three tool calls in a turn produced garbled audio and no earlier
   speech.
-- `web_search` still covers everything that is not news (prices, products,
-  people, schedules, events). `searchExa` livecrawls and, when `SearchRecency`
-  recognises a news-ish query ("news", "today", "latest", "this weekend", …),
-  limits results with `startPublishedDate`; every result's publication date is
-  passed on as `published` (Brave's `page_age`) and the tool result carries
-  `today`, so a stray news query is still dated rather than recalled.
+- **Search and fetch are the app's tools, so every transport has them.**
+  `web_search` and `fetch_url` are client tools executed by `ToolRegistry`, not
+  features of the media path: WebSocket, AOQ and WebRTC send the same
+  `session.update` and the same `function_call_output` items, so a lookup answers
+  the same on all three. `fetch_url` (`ToolDefinitions.FETCH_NAME`, required
+  `url`) runs `ToolRegistry.fetchPage`: public http(s) only (no localhost, `.local`
+  or `.internal`), a browser user agent, at most 1.5 MB read, and
+  `PageFetcher` turns HTML into readable text (scripts, styles and comments
+  dropped, entities decoded) or keeps a JSON/API answer as JSON, clipped to 6 000
+  characters. Pages are cached for 10 minutes and fetched once at a time, so the
+  same link costs one request in a search, a tool call and a grounded handoff.
+  The session instructions require the model to call `fetch_url` instead of
+  claiming a page cannot be accessed.
+- `web_search` covers everything that is not news: prices, products, people,
+  schedules, events, and the pages those answers live on. `searchExa` livecrawls
+  and, when `SearchRecency` recognises a news-ish query ("news", "today",
+  "latest", "this weekend", …), limits results with `startPublishedDate`; every
+  result's publication date is passed on as `published` (Brave's `page_age`) and
+  the tool result carries `today`, so a stray news query is still dated rather
+  than recalled. The search runs once through `ToolRegistry.search`, shared with
+  the grounded handoff below, so the tool and the handoff cannot drift apart.
 - `get_location` resolves the device position (network provider first, then GPS)
   and falls back to a fresh `LocationManager.getCurrentLocation` fix when the
   last-known location is older than 2 minutes. It also reverse-geocodes a place
@@ -463,19 +510,27 @@ Escalation has three triggers and one engine:
    (often already finished); otherwise it is dropped at `response.done`, on
    barge-in, live-mode off, interrupt, stop, shutdown or reconnect.
 
-**A news task never reaches the reasoner.** `deep_reasoning` is for reasoning,
-not for live facts: the configured text model has no usable live news source of
-its own. `RealtimeSession.startHandoff` therefore checks
-`HandoffRouter.isNewsTask(task)` before it starts any reasoning call; a news
-request is answered from the same `get_news` digest pipeline (the
-`provider:section` cache is usually already warm from the prefetch), and the
-call's `function_call_output` is `NewsPrompt.toolOutput`, so the realtime model
-reads dated stories instead of a refusal. `startSpeculation` skips news
-transcripts for the same reason, and with no digest model the call returns
+**A live task reaches the reasoner only with evidence.** `deep_reasoning` is for
+reasoning, not for live facts: the configured text model has no usable live
+source of its own (its `enable_search` index answered "I'm unable to access the
+live Hugging Face Papers page" for exactly this request on AOQ, 2026-12-09, with
+search on, and that refusal was spoken). `RealtimeSession.startHandoff` therefore
+checks `HandoffRouter.isNewsTask(task)` first; a news request is answered from
+the same `get_news` digest pipeline (the `provider:section` cache is usually
+already warm from the prefetch), and the call's `function_call_output` is
+`NewsPrompt.toolOutput`, so the realtime model reads dated stories instead of a
+refusal. Any other live task (`HandoffRouter.isLiveLookupTask`: today/latest/
+trending/price/schedule/papers/an explicit URL, minus code and maths) is grounded
+before the reasoning call: `ToolRegistry.liveReference` runs the app's own search
+and fetches the text of the two most relevant pages, and `HandoffPrompt.messages`
+puts that material in the dossier under "Live material the app fetched just
+now", which the system prompt marks as the only current source. `startSpeculation`
+skips news and live-lookup transcripts, because a warm call has neither the
+digest nor the evidence. With no digest model the news call returns
 `NewsPrompt.redirectToNews()`, which tells the model to call `get_news` rather
-than answer from memory. The classifier excludes code and maths tasks that
-merely mention news (a function that fetches it, a proof about it), and a tutor
-session without the `get_news` tool keeps the plain handoff.
+than answer from memory. The classifiers exclude code and maths tasks that
+merely mention news or live facts (a function that fetches them, a proof about
+them), and a tutor session without the `get_news` tool keeps the plain handoff.
 
 Handoff runs off the session mutex and reports through
 `SessionListener.onHandoff` (chat card + snackbar on failure) and `onUsage`.
@@ -541,6 +596,17 @@ silently never firing.
   learning record. Generic memory management applies to the selected mode's facts.
   Progress reset preserves chats and personal facts. Learning context is sent to
   the vendor as prompt text, just like regular device memory.
+- Tutor transcription pins `input_audio_transcription.language` to `es`
+  (`SessionConfig.transcriptionLanguage`, set from the mode in
+  `AppViewModel.buildConfig`), and the assistant pins `en`. Leaving the vendor's
+  auto-detection on labelled short Spanish answers as Italian or English —
+  measured on the 2026-12-07 AOQ reports: "el pan" came back as "Ti
+  arrotondiamo." and "huevo" as "Where am I?" — which corrupted the chat bubbles
+  and the learning record while the realtime model had heard the audio
+  correctly. An English reply inside a lesson is now transcribed as Spanish-ish
+  text; the model still hears it, so only the stored transcript is affected. A
+  user who wants another language needs a new value here (a per-mode setting is
+  not exposed).
 - The tutor's voice is its own setting (`AppSettings.tutorVoice`, Nacho by
   default) and its dropdown lists only the clones recorded for the tutor, never
   the assistant's English voices — see "Cloned voices".
@@ -748,12 +814,19 @@ rate"), which is what the models actually follow.
     AOQ token request returns a credential-less `{"status_name":"Success"}` and
     WebRTC signalling answers HTTP 500, so `ModelInfo.supportedTransports`
     restricts it to WebSocket and the app falls back automatically.
-  - **Audio routing**: when Bluetooth/USB/hearing-aid output is connected the
-    SDK runs in media mode so audio follows that route; with no external
-    output it uses VoIP mode + loudspeaker + hardware AEC. The SDK puts the
-    platform in `MODE_IN_COMMUNICATION` and owns route selection, so AOQ does
-    not use `AudioFocus` or pin an input device itself. Barge-in interrupts
-    and stops the player immediately; text turns stop and purge playback.
+  - **Audio routing**: AOQ always runs in VoIP (communication) mode, never
+    media mode. VoIP is the mode with echo cancellation and the SCO link: the
+    SDK has its own AEC (Aliyun AEC + WebRTC APM in `libaoq_client_sdk.so`), and
+    `AoqCreateConfig.isBTScoMode` is set whenever a Bluetooth output is
+    connected so the headset's microphone is used. With no external output the
+    loudspeaker is forced as the AEC reference (`enableSpeakerphone(true)`);
+    with a headset or car unit the platform route is kept. Media mode followed
+    a car stereo but captured without AEC: the microphone heard the assistant,
+    the server transcribed it as a user turn and the model answered its own
+    words (2026-12-10). `isDefaultSpeaker` is only true without an external
+    output. The SDK puts the platform in `MODE_IN_COMMUNICATION` and owns route
+    selection, so AOQ does not use `AudioFocus` or pin an input device itself.
+    Text turns stop and purge playback.
   - Typed image attachments use the multimodal reasoning API, not AOQ video.
 - Typed questions need both the reasoning endpoint and the realtime session for
   shared conversation context. Show failures instead of silently falling back.

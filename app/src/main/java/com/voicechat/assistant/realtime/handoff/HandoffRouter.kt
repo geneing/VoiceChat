@@ -46,6 +46,27 @@ object HandoffRouter {
         RegexOption.IGNORE_CASE,
     )
 
+    /**
+     * A task whose answer depends on what is true right now. The reasoning model
+     * has no live source of its own — measured on AOQ (2026-12-09) with
+     * `enable_search` on, it answered "I'm unable to access the live Hugging
+     * Face Papers page" — so the app runs its own search and fetch and hands the
+     * material to it. Code and maths stay pure reasoning.
+     */
+    private val LIVE = Regex(
+        "\\b(" +
+            "today|tonight|right now|currently|at the moment|latest|current|" +
+            "trending|recent|this week|this month|this year|yesterday|last night|" +
+            "new (model|paper|release|version)|releases?|launch(?:ed|es)?|" +
+            "price|cost|stock|score|schedule|available|in stock|" +
+            "who (is|are|won|leads?)|when (is|are|does|did)|what happened|" +
+            "hugging ?face|arxiv|papers? page|headlines?|news|live" +
+            ")\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val URL = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+
     fun shouldEscalate(
         text: String,
         config: HandoffConfig?,
@@ -78,6 +99,16 @@ object HandoffRouter {
         val lower = text.lowercase()
         if (CODE.containsMatchIn(lower) || MATH.containsMatchIn(lower)) return false
         return NEWS_TASK.containsMatchIn(lower)
+    }
+
+    /** A `deep_reasoning` task that the app's own search and fetch can ground. */
+    fun isLiveLookupTask(task: String): Boolean {
+        val text = task.trim()
+        if (text.isEmpty()) return false
+        val lower = text.lowercase()
+        if (CODE.containsMatchIn(lower) || MATH.containsMatchIn(lower)) return false
+        if (URL.containsMatchIn(lower)) return true
+        return LIVE.containsMatchIn(lower)
     }
 
     /**

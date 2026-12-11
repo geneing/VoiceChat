@@ -146,6 +146,35 @@ class HandoffRouterTest {
     }
 
     @Test
+    fun `a live lookup task is grounded with the app's search and fetch`() {
+        assertTrue(
+            HandoffRouter.isLiveLookupTask(
+                "What are the top papers currently listed on the Hugging Face Papers page?",
+            ),
+        )
+        assertTrue(
+            HandoffRouter.isLiveLookupTask(
+                "List the currently trending papers on the Hugging Face Papers page.",
+            ),
+        )
+        assertTrue(HandoffRouter.isLiveLookupTask("What are the trending papers today?"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Show me the latest arXiv papers on diffusion."))
+        assertTrue(HandoffRouter.isLiveLookupTask("Any new model releases this week?"))
+        assertTrue(HandoffRouter.isLiveLookupTask("What is the price of Bitcoin right now?"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Who won the match last night?"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Read https://example.com/status and explain it."))
+    }
+
+    @Test
+    fun `reasoning and design tasks are not searched`() {
+        assertFalse(HandoffRouter.isLiveLookupTask("Explain the attention mechanism in a transformer."))
+        assertFalse(HandoffRouter.isLiveLookupTask("Write a function that downloads arXiv papers."))
+        assertFalse(HandoffRouter.isLiveLookupTask("Prove the bound in the paper, step by step."))
+        assertFalse(HandoffRouter.isLiveLookupTask("Design a REST API for a todo app with auth."))
+        assertFalse(HandoffRouter.isLiveLookupTask("Compare JWT and session cookies for this app."))
+    }
+
+    @Test
     fun `a news task is answered by the digest the pipeline built`() {
         assertTrue(HandoffRouter.isNewsTask("What's the news today?"))
         val digest = NewsPrompt.toolOutput(

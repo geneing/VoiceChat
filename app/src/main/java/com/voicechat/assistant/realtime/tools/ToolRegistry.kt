@@ -103,6 +103,14 @@ class ToolRegistry(
     private val newsFlights =
         java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<NewsSection>>()
 
+    private data class CachedPage(val at: Long, val text: String)
+
+    /** Read pages, so the same link costs one request in a search and a handoff. */
+    private val pageCache =
+        java.util.concurrent.ConcurrentHashMap<String, CachedPage>()
+    private val pageFlights =
+        java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<String?>>()
+
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val DIRECT_EXECUTOR = Executor { runnable -> runnable.run() }
@@ -110,6 +118,9 @@ class ToolRegistry(
         const val MAX_LOCATION_AGE_MS = 120_000L
         const val NEWS_SNIPPET_CHARS = 140
         const val NEWS_CACHE_TTL_MS = 10 * 60_000L
+        const val BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/127.0 Mobile Safari/537.36 VoiceChat/1.0"
         const val RECALL_TOOL_LIMIT = 6
         const val NO_MEMORY = "Device memory is not available in this session."
     }
@@ -159,6 +170,7 @@ class ToolRegistry(
                 "get_reddit_briefing" -> briefings.reddit(json.parseToJsonElement(argumentsJson).jsonObject)
                 "save_for_later" -> briefings.save(json.parseToJsonElement(argumentsJson).jsonObject)
                 "web_search" -> webSearch(argumentsJson, searchProvider)
+                ToolDefinitions.FETCH_NAME -> fetchPage(argument(argumentsJson, "url"))
                 ToolDefinitions.RECALL_NAME -> recallMemory(argumentsJson, if (spanishTutor) tutorMemory else memory)
                 ToolDefinitions.REMEMBER_NAME -> rememberFact(argumentsJson, if (spanishTutor) tutorMemory else memory)
                 ToolDefinitions.FORGET_NAME -> forgetFact(argumentsJson, if (spanishTutor) tutorMemory else memory)
@@ -471,23 +483,24 @@ class ToolRegistry(
         }
     }
 
-    private fun webSearch(argumentsJson: String, provider: SearchProvider): String {
-        val query = runCatching {
-            json.parseToJsonElement(argumentsJson).jsonObject["query"]?.jsonPrimitive?.content
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: return errorResult("Missing query.")
+    private data class SearchOutcome(
+        val provider: String?,
+        val results: List<SearchResult>,
+        val rejected: List<String> = emptyList(),
+    )
+
+    /**
+     * Runs the selected provider first, then the remaining providers that have
+     * credentials. Shared by the `web_search` tool and by [liveReference], so a
+     * handoff search and a tool search cannot drift apart.
+     */
+    private fun search(query: String, provider: SearchProvider): SearchOutcome {
         val chain = searchFallbackChain(
             selected = provider,
             hasExaKey = exaApiKey.isNotBlank(),
             hasBraveKey = BuildConfig.BRAVE_SEARCH_API_KEY.isNotBlank(),
             rejected = rejectedProviders.toSet(),
         )
-        if (chain.isEmpty()) {
-            return errorResult(
-                "No web search provider is available. Configure a valid Exa key in " +
-                    "secrets/exa.key or a Brave key in secrets/brave.key and rebuild.",
-            )
-        }
         val rejected = mutableListOf<String>()
         chain.forEach { candidate ->
             val attempt = when (candidate) {
@@ -507,32 +520,7 @@ class ToolRegistry(
                     "Search results",
                     "${candidate.name.lowercase()}: ${attempt.results.size}",
                 )
-                return buildJsonObject {
-                    put("query", query)
-                    put("provider", candidate.name.lowercase())
-                    put("today", java.time.LocalDate.now().toString())
-                    if (rejected.isNotEmpty()) {
-                        put(
-                            "provider_warnings",
-                            JsonArray(rejected.map { JsonPrimitive("$it rejected its API key") }),
-                        )
-                    }
-                    put(
-                        "results",
-                        buildJsonArray {
-                            attempt.results.forEach { item ->
-                                add(
-                                    buildJsonObject {
-                                        put("title", item.title)
-                                        put("url", item.url)
-                                        put("snippet", item.snippet)
-                                        item.published?.let { put("published", it) }
-                                    },
-                                )
-                            }
-                        },
-                    )
-                }.toString()
+                return SearchOutcome(candidate.name.lowercase(), attempt.results, rejected)
             }
             AppLog.warn(
                 LogCategory.TOOLS,
@@ -540,17 +528,59 @@ class ToolRegistry(
                 candidate.name.lowercase(),
             )
         }
+        return SearchOutcome(null, emptyList(), rejected)
+    }
+
+    private fun webSearch(argumentsJson: String, provider: SearchProvider): String {
+        val query = runCatching {
+            json.parseToJsonElement(argumentsJson).jsonObject["query"]?.jsonPrimitive?.content
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return errorResult("Missing query.")
+        val chain = searchFallbackChain(
+            selected = provider,
+            hasExaKey = exaApiKey.isNotBlank(),
+            hasBraveKey = BuildConfig.BRAVE_SEARCH_API_KEY.isNotBlank(),
+            rejected = rejectedProviders.toSet(),
+        )
+        if (chain.isEmpty()) {
+            return errorResult(
+                "No web search provider is available. Configure a valid Exa key in " +
+                    "secrets/exa.key or a Brave key in secrets/brave.key and rebuild.",
+            )
+        }
+        val outcome = search(query, provider)
         return buildJsonObject {
             put("query", query)
-            put("results", JsonArray(emptyList()))
-            put("providers_tried", JsonArray(chain.map { JsonPrimitive(it.name.lowercase()) }))
-            if (rejected.isNotEmpty()) {
+            outcome.provider?.let { put("provider", it) }
+            put("today", LocalDate.now().toString())
+            if (outcome.rejected.isNotEmpty()) {
                 put(
                     "provider_warnings",
-                    JsonArray(rejected.map { JsonPrimitive("$it rejected its API key") }),
+                    JsonArray(outcome.rejected.map { JsonPrimitive("$it rejected its API key") }),
                 )
             }
-            put("note", "No search results were returned by any provider.")
+            put(
+                "results",
+                buildJsonArray {
+                    outcome.results.forEach { item ->
+                        add(
+                            buildJsonObject {
+                                put("title", item.title)
+                                put("url", item.url)
+                                put("snippet", item.snippet)
+                                item.published?.let { put("published", it) }
+                            },
+                        )
+                    }
+                },
+            )
+            if (outcome.results.isEmpty()) {
+                put(
+                    "providers_tried",
+                    JsonArray(chain.map { JsonPrimitive(it.name.lowercase()) }),
+                )
+                put("note", "No search results were returned by any provider.")
+            }
         }.toString()
     }
 
@@ -602,6 +632,157 @@ class ToolRegistry(
                     runCatching { newsSection(section, provider) }
                 }
             }.awaitAll()
+        }
+    }
+
+    /**
+     * Reads one public page as text for the `fetch_url` tool. Cached for
+     * [NEWS_CACHE_TTL_MS] and fetched once at a time, so the same link costs one
+     * request in a search, a tool call and a grounded handoff.
+     */
+    suspend fun fetchPage(rawUrl: String): String {
+        val url = PageFetcher.resolveUrl(rawUrl)
+            ?: return errorResult("Only public http or https links can be opened.")
+        val text = fetchText(url)
+        if (text.isBlank()) {
+            return errorResult(
+                "The page could not be read. Try another link or answer from the search results.",
+            )
+        }
+        return buildJsonObject {
+            put("ok", true)
+            put("url", url)
+            put("as_of", LocalDate.now().toString())
+            put("content", text)
+            put(
+                "hint",
+                "This is the page's current text. Answer from it, keep its dates and " +
+                    "numbers, and say plainly when it does not contain what was asked.",
+            )
+        }.toString()
+    }
+
+    /**
+     * Live material for a reasoning task that depends on current facts: the
+     * app's own search plus the text of the most relevant pages. The reasoning
+     * model sees none of this by itself, and its native search returned stale
+     * index text for exactly these questions. "" means nothing was found.
+     */
+    suspend fun liveReference(task: String, provider: SearchProvider): String =
+        withContext(Dispatchers.IO) {
+            val query = task.replace(Regex("\\s+"), " ").trim().take(200)
+            if (query.isBlank()) return@withContext ""
+            val outcome = search(query, provider)
+            if (outcome.results.isEmpty()) return@withContext ""
+            val pages = coroutineScope {
+                outcome.results.take(2).map { result ->
+                    async(Dispatchers.IO) {
+                        result.url.takeIf { it.isNotBlank() }?.let { fetchText(it) }.orEmpty()
+                    }
+                }.awaitAll()
+            }
+            buildJsonObject {
+                put("as_of", LocalDate.now().toString())
+                put("query", query)
+                put("provider", outcome.provider ?: "none")
+                putJsonArray("search_results") {
+                    outcome.results.take(5).forEach { item ->
+                        add(
+                            buildJsonObject {
+                                put("title", item.title)
+                                put("url", item.url)
+                                item.published?.let { put("published", it.take(10)) }
+                                put("snippet", PageFetcher.clip(item.snippet, 900))
+                            },
+                        )
+                    }
+                }
+                putJsonArray("pages") {
+                    pages.forEachIndexed { index, text ->
+                        if (text.isNotBlank()) {
+                            add(
+                                buildJsonObject {
+                                    put("url", outcome.results[index].url)
+                                    put("text", PageFetcher.clip(text, 2_500))
+                                },
+                            )
+                        }
+                    }
+                }
+            }.toString()
+        }
+
+    /** Reads a page, "" when it cannot be read. Never throws on HTTP failures. */
+    private suspend fun fetchText(url: String): String = withContext(Dispatchers.IO) {
+        val cached = pageCache[url]
+        if (cached != null && System.currentTimeMillis() - cached.at < NEWS_CACHE_TTL_MS) {
+            return@withContext cached.text
+        }
+        val flight = CompletableDeferred<String?>()
+        val existing = pageFlights.putIfAbsent(url, flight)
+        if (existing != null) return@withContext existing.await().orEmpty()
+        try {
+            val text = readPage(url)
+            if (text.isNotBlank()) {
+                pageCache[url] = CachedPage(System.currentTimeMillis(), text)
+                AppLog.info(LogCategory.TOOLS, "Page fetched", "${url.take(160)} ${text.length} chars")
+            }
+            flight.complete(text.ifBlank { null })
+            text
+        } catch (error: CancellationException) {
+            flight.completeExceptionally(error)
+            throw error
+        } catch (error: java.io.IOException) {
+            flight.complete(null)
+            AppLog.warn(LogCategory.TOOLS, "Page fetch failed", error.message)
+            ""
+        } catch (error: Exception) {
+            // A waiter must never hang on an unexpected failure.
+            flight.completeExceptionally(error)
+            AppLog.warn(LogCategory.TOOLS, "Page processing failed", error.message)
+            ""
+        } finally {
+            pageFlights.remove(url, flight)
+        }
+    }
+
+    private fun readPage(url: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.8")
+            .header("Accept-Language", "en")
+            .build()
+        return httpClient.newCall(request).execute().use { response ->
+            // Redirects are followed, so the final URL is checked again: a
+            // public link must not redirect the model into the device or a LAN.
+            if (PageFetcher.resolveUrl(response.request.url.toString()) == null) {
+                AppLog.warn(LogCategory.TOOLS, "Page redirect left the public web", url.take(120))
+                return ""
+            }
+            if (!response.isSuccessful) {
+                AppLog.warn(LogCategory.TOOLS, "Page fetch rejected", "status=${response.code} ${url.take(120)}")
+                return ""
+            }
+            val body = response.body ?: return ""
+            val media = body.contentType()
+            val type = media?.toString().orEmpty()
+            // Only text comes back: a PDF or an image would reach the model as noise.
+            if (type.startsWith("image/") || type.startsWith("audio/") || type.startsWith("video/") ||
+                type.contains("octet-stream") || type.contains("pdf") || type.contains("zip")
+            ) {
+                return ""
+            }
+            val charset = media?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+            val source = body.source()
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8 * 1024)
+            while (out.size() < PageFetcher.MAX_BYTES) {
+                val read = source.read(buffer, 0, minOf(buffer.size, PageFetcher.MAX_BYTES - out.size()))
+                if (read <= 0) break
+                out.write(buffer, 0, read)
+            }
+            PageFetcher.text(String(out.toByteArray(), charset), type)
         }
     }
 

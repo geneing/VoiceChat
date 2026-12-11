@@ -357,11 +357,45 @@ fun SettingsScreen(
                             "The app also runs the platform echo canceller in voice mode."
                     } else {
                         "semantic_vad filters filler sounds. semantic_vad_ec also makes " +
-                            "barge-in easier."
+                            "barge-in easier. If short answers are never picked up, " +
+                            "switch to server_vad, which is purely acoustic."
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (settings.turnDetection.startsWith("semantic_vad")) {
+                    DropdownSetting(
+                        label = "Semantic turn patience",
+                        value = settings.eagerness,
+                        options = listOf(
+                            "auto" to "Auto",
+                            "low" to "Low",
+                            "medium" to "Medium",
+                            "high" to "High",
+                        ),
+                        onSelect = { value ->
+                            viewModel.updateSettings { it.copy(eagerness = value) }
+                        },
+                    )
+                    Text(
+                        "Low waits longest for you to finish a thought; high ends the " +
+                            "turn soonest, so a one-word reply is not held open waiting " +
+                            "for more. The server accepts it on every semantic model but " +
+                            "may ignore it.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (settings.transport == TransportKind.AOQ) {
+                    Text(
+                        "AOQ opens with " +
+                            settings.modelInfo.defaultTurnDetectionFor(TransportKind.AOQ) +
+                            ": it cannot run the on-device gate, and the semantic " +
+                            "detector silently ignored short answers on it.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 SliderSetting(
                     label = "VAD threshold",
                     valueText = String.format(java.util.Locale.US, "%.2f", settings.vadThreshold),

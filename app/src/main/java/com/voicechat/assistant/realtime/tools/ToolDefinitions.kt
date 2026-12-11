@@ -194,6 +194,24 @@ object ToolDefinitions {
     }
 
     /**
+     * Read a page or API URL. Search returns snippets; a list, a table or
+     * today's items only exist on the page, and the reasoning model is grounded
+     * with the same fetch. Public http(s) only.
+     */
+    private val fetchUrl = tool(
+        "fetch_url",
+        "Open a public web page or API URL and read its text. Call it when a " +
+            "search snippet or your own knowledge is not enough: a page the user " +
+            "named, a list of today's items, a table, a changelog or an article. " +
+            "Never say you cannot access a page without calling it first.",
+        Field(
+            "url",
+            "Exact http or https link, for example https://huggingface.co/papers.",
+            required = true,
+        ),
+    )
+
+    /**
      * Device memory: the model asks for facts the app stored earlier, stores a
      * fact the user wants remembered, or forgets one. All three run in
      * `ToolRegistry` against the local database; the model never sees the table.
@@ -371,6 +389,7 @@ object ToolDefinitions {
         add(weather)
         drivingTools.forEach { add(it) }
         if (includeWebSearch) add(webSearch)
+        add(fetchUrl)
         add(news)
         if (includeMemory) {
             add(recallMemory)
@@ -385,6 +404,7 @@ object ToolDefinitions {
 
     const val HANDOFF_NAME = "deep_reasoning"
     const val NEWS_NAME = "get_news"
+    const val FETCH_NAME = "fetch_url"
     const val RECALL_NAME = "recall_memory"
     const val REMEMBER_NAME = "remember_fact"
     const val FORGET_NAME = "forget_fact"

@@ -27,6 +27,17 @@ class ModelCapabilitiesTest {
     }
 
     @Test
+    fun `aoq opens with the acoustic detector and the other transports do not`() {
+        // The semantic layer ignored short answers on AOQ (2026-12-07 reports),
+        // while the vendor SDK owns capture there and no client gate can help.
+        assertEquals("server_vad", omni.defaultTurnDetectionFor(TransportKind.AOQ))
+        assertEquals("semantic_vad", omni.defaultTurnDetectionFor(TransportKind.WEBSOCKET))
+        assertEquals("semantic_vad", omni.defaultTurnDetectionFor(TransportKind.WEBRTC))
+        // A model without its own AOQ default keeps the shared one.
+        assertEquals("smart_turn_v2", audio.defaultTurnDetectionFor(TransportKind.AOQ))
+    }
+
+    @Test
     fun `audio model exposes the 3_1 voice list only`() {
         assertEquals(89, audio.voices.size)
         assertTrue(audio.voices.contains("longanqian_v3.1"))

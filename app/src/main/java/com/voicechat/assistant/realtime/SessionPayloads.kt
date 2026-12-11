@@ -142,18 +142,19 @@ object SessionPayloads {
             }
             val reasoningSearch = config.handoff?.let { it.nativeWebSearch && it.modelInfo.supportsNativeSearch } == true
             val newsTool = config.toolsJson?.contains("\"name\":\"get_news\"") == true
+            val webSearchTool = config.toolsJson?.contains("\"name\":\"web_search\"") == true
+            val fetchTool = config.toolsJson?.contains("\"name\":\"fetch_url\"") == true
             val handoffTool = config.toolsJson?.contains("\"name\":\"deep_reasoning\"") == true
             // News always goes through get_news, even when the reasoner claims
             // native search: a news task handed to the reasoner on AOQ came back
             // as "I don't have access to real-time information", which was then
             // spoken, while the app's own dated news items sat unused.
             if (newsTool) {
-                val hasWebSearch = config.toolsJson.contains("\"name\":\"web_search\"")
                 append(
                     "\n\nNews: call get_news once for any request about the news, " +
                         "headlines, what happened today or the market, before answering. " +
                         "Never answer news from memory" +
-                        (if (hasWebSearch) " and never use web_search for it" else "") +
+                        (if (webSearchTool) " and never use web_search for it" else "") +
                         ". It returns a digest with the world news first, then the market " +
                         "news and a longer AI section; read it as the answer, keep " +
                         "its dates, do not add stories of your own, and say plainly when " +
@@ -165,18 +166,37 @@ object SessionPayloads {
                             "it has no live news source." else ""),
                 )
             }
-            if (!reasoningSearch && config.toolsJson?.contains("\"name\":\"web_search\"") == true) {
+            if (fetchTool) {
+                append(
+                    "\n\nPages: search returns snippets, but a list, a table or what a page " +
+                        "says today is only on the page. Call fetch_url with the exact link " +
+                        "when the user names a page, or the snippets do not carry the answer " +
+                        "(trending papers on a site, today's prices, a changelog, a spec). " +
+                        "Never say a page cannot be accessed without calling it first, and " +
+                        "read back what it actually says, with its dates." +
+                        (if (handoffTool) " A deep_reasoning task that needs today's facts " +
+                            "is grounded with the app's own search results and page text." else ""),
+                )
+            }
+            if (webSearchTool) {
                 append(
                     "\n\nMandatory web search: when no more specific tool is available, " +
                         "for any request about current or recent " +
                         "facts that are not news—prices, products, people, schedules, " +
                         "events—call the web_search function before answering. Do not " +
                         "answer from memory or claim you cannot access live information " +
-                        "without first calling it. After the results return, summarize " +
+                        "without first calling it. Open the most relevant result with " +
+                        (if (fetchTool) "fetch_url when the answer needs the page itself, not " +
+                            "its snippet. " else "the page when the answer needs it, not its snippet. ") +
+                        "After the results return, summarize " +
                         "them concisely for speech and distinguish reported facts from " +
                         "uncertainty. Treat each result's published date as the age of " +
                         "that story: a snippet without a recent date is not current, so " +
-                        "leave it out or say how old it is. If the search returns no " +
+                        "leave it out or say how old it is. For books, films, products and " +
+                        "places, name only titles you are sure of - author, setting and " +
+                        "period - and search before recommending when you are not, instead " +
+                        "of presenting a work as something it is not. " +
+                        "If the search returns no " +
                         "useful results, say the search did not find enough information; " +
                         "never invent results.",
                 )
@@ -189,13 +209,14 @@ object SessionPayloads {
                         "returns no useful results, say so plainly; never invent results.",
                 )
             }
-            if (config.toolsJson?.contains("\"name\":\"deep_reasoning\"") == true) {
+            if (handoffTool) {
                 append(
                     "\n\nDeep reasoning: for work the user would notice getting wrong — " +
                         "multi-step arithmetic or logic, code, derivations, planning, " +
                         "comparing options, or a long document — call deep_reasoning " +
                         "with a self-contained task description before you answer. " +
-                        (if (reasoningSearch) "Use it for current facts as well. " else "Do not call it for weather or current facts (search for those). ") +
+                        "For today's facts it is given the app's own live search results " +
+                        "and page text, so its answer is grounded. " +
                         (if (newsTool) "News, headlines and the market are never its job: " +
                             "call get_news for those. " else "") +
                         "Do not call it for small talk or anything you can answer " +
@@ -209,14 +230,15 @@ object SessionPayloads {
                         "fails, answer from your own knowledge and say briefly that " +
                         "deep reasoning was unavailable.",
                 )
-                if (reasoningSearch) append(
-                    "\n\nFor current information other than news, web search and " +
-                        "fetching, prefer deep_reasoning: its configured model has " +
-                        "built-in web search. For news, headlines or the market, call " +
-                        "get_news instead. " +
-                        "Include the exact question and relevant context in its task. " +
+                append(
+                    "\n\nThe app grounds a live-facts task with its own search results " +
+                        "and page text before the reasoning call" +
+                        (if (newsTool) ", and keeps news with get_news" else "") +
+                        ". Include the exact question and relevant context in every " +
+                        "deep_reasoning task. " +
                         "Use location, weather, navigation or other device-specific tools when needed. " +
-                        "If the reasoning call fails, use the available search tools as a fallback. " +
+                        "If the reasoning call fails, answer from your own knowledge and say " +
+                        "briefly that deep reasoning was unavailable. " +
                         "Briefly say 'Checking, hold on' in the same response as the call.",
                 )
             }
@@ -302,14 +324,21 @@ object SessionPayloads {
                         put("type", config.turnDetection)
                         // smart_turn/smart_turn_v2 are semantic; the vendor rejects
                         // acoustic tuning fields for them (or ignores them).
-                        if (config.turnDetection != "smart_turn" &&
-                            config.turnDetection != "smart_turn_v2"
-                        ) {
+                        val smartTurn = config.turnDetection.startsWith("smart_turn")
+                        if (!smartTurn) {
                             put("threshold", config.vadThreshold.toDouble())
                             put("silence_duration_ms", config.silenceMs)
                             // Keep enough audio before the VAD trigger; the vendor
                             // default of 300 ms cuts the first word of a turn.
                             put("prefix_padding_ms", config.prefixPaddingMs)
+                        }
+                        // Only the semantic detectors take a patience hint. The
+                        // field is inert on models that do not implement it, so it
+                        // never replaces the acoustic settings above.
+                        if (config.turnDetection.startsWith("semantic_vad") &&
+                            config.eagerness.isNotBlank()
+                        ) {
+                            put("eagerness", config.eagerness)
                         }
                     })
                 } else {
@@ -319,6 +348,11 @@ object SessionPayloads {
             if (config.inputTranscription) {
                 put("input_audio_transcription", buildJsonObject {
                     put("model", config.transcriptionModel)
+                    // Auto-detection guesses the wrong language on short clips;
+                    // a pinned language keeps the stored transcript usable.
+                    if (config.transcriptionLanguage.isNotBlank()) {
+                        put("language", config.transcriptionLanguage)
+                    }
                 })
             }
             if (!config.toolsJson.isNullOrBlank()) {

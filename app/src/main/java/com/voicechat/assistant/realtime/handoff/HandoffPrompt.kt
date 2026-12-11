@@ -21,7 +21,7 @@ object HandoffPrompt {
 
     private const val MAX_TURN_CHARS = 1_200
     private const val MAX_SUMMARY_CHARS = 420
-    private const val MAX_REFERENCE_CHARS = 6_000
+    private const val MAX_REFERENCE_CHARS = 12_000
 
     /** One conversation turn. `role` is `user` or `assistant`. */
     data class Turn(val role: String, val text: String, val images: List<String> = emptyList())
@@ -37,8 +37,10 @@ object HandoffPrompt {
         Work the task out properly. Be correct and complete, show the essential
         steps, and never invent facts, sources or tool results. When the task
         needs information you do not have, say exactly what is missing instead of
-        guessing. Use markdown in the answer; the spoken summary must stay plain
-        text.
+        guessing. When the app attached live material, treat it as the only
+        source of current facts: use its dates, numbers and links, prefer it over
+        your own memory, and say plainly when it does not cover the task. Use
+        markdown in the answer; the spoken summary must stay plain text.
 
         Reply exactly in this shape:
 
@@ -52,13 +54,15 @@ object HandoffPrompt {
 
     /**
      * Assembled chat messages: one system prompt plus one user dossier holding
-     * the recent conversation and the task itself.
+     * the recent conversation, [reference] (live search results and page text the
+     * app fetched for a current-facts task) and the task itself.
      */
     fun messages(
         transcript: List<Turn>,
         task: String,
         contextTurns: Int,
         depth: String = "detailed",
+        reference: String? = null,
         now: ZonedDateTime = ZonedDateTime.now(),
     ): List<Turn> {
         val recent = if (contextTurns <= 0) emptyList() else transcript.takeLast(contextTurns)
@@ -72,6 +76,12 @@ object HandoffPrompt {
                     append('\n')
                 }
                 append('\n')
+            }
+            if (!reference.isNullOrBlank()) {
+                append("Live material the app fetched just now (its own search results and page text; ")
+                append("this is the only current source you have for the task):\n")
+                append(reference.take(MAX_REFERENCE_CHARS))
+                append("\n\n")
             }
             append("Task: ")
             append(task.trim())

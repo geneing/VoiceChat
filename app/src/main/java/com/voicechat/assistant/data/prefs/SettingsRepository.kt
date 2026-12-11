@@ -45,6 +45,14 @@ data class AppSettings(
      */
     val vadThreshold: Float = 0.35f,
     val silenceMs: Int = 600,
+    /**
+     * How readily a *semantic* turn detector closes a turn: `auto`, `low`,
+     * `medium` or `high`. `high` reacts soonest, which catches one-word replies
+     * such as a tutor answer. The vendor accepts the field on every semantic
+     * model and does not echo it back, so it must never be the only way to make
+     * a short turn reach the model (see AGENTS.md).
+     */
+    val eagerness: String = "auto",
     val onDeviceVad: Boolean = true,
     val vadSensitivityDb: Float = 9f,
     val inputTranscription: Boolean = true,
@@ -116,6 +124,7 @@ class SettingsRepository(private val context: Context) {
             turnDetection = prefs[Keys.turnDetection] ?: defaults.turnDetection,
             vadThreshold = prefs[Keys.vadThreshold] ?: defaults.vadThreshold,
             silenceMs = prefs[Keys.silenceMs] ?: defaults.silenceMs,
+            eagerness = prefs[Keys.eagerness] ?: defaults.eagerness,
             onDeviceVad = prefs[Keys.onDeviceVad] ?: defaults.onDeviceVad,
             vadSensitivityDb = prefs[Keys.vadSensitivityDb] ?: defaults.vadSensitivityDb,
             inputTranscription = prefs[Keys.inputTranscription] ?: defaults.inputTranscription,
@@ -230,6 +239,29 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
+     * Moves an install that already runs AOQ off the semantic detector, whose
+     * semantic layer silently ignored short answers. Only a stored value that
+     * is still the model default is replaced, so a detector the user picked is
+     * left alone; a session opened later on AOQ adopts the same default.
+     */
+    suspend fun applyAoqTurnDetectionMigration() {
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.aoqTurnDetectionMigrated] == true) return@edit
+            prefs[Keys.aoqTurnDetectionMigrated] = true
+            val transport = prefs[Keys.transport]?.let { name ->
+                TransportKind.entries.firstOrNull { it.name == name }
+            } ?: return@edit
+            if (transport != TransportKind.AOQ) return@edit
+            val model = prefs[Keys.model] ?: AppSettings().model
+            val info = RealtimeDefaults.models.firstOrNull { it.id == model } ?: return@edit
+            val stored = prefs[Keys.turnDetection]
+            if (stored == null || stored == info.defaultTurnDetection) {
+                prefs[Keys.turnDetection] = info.defaultTurnDetectionFor(TransportKind.AOQ)
+            }
+        }
+    }
+
+    /**
      * Takes the default prompt from `assets/prompts.json` whenever the shipped
      * file carries a version this install has not applied yet (a fresh install
      * has none). A stored prompt that is still one of the file's known
@@ -297,6 +329,7 @@ class SettingsRepository(private val context: Context) {
         prefs[Keys.turnDetection] = s.turnDetection
         prefs[Keys.vadThreshold] = s.vadThreshold
         prefs[Keys.silenceMs] = s.silenceMs
+        prefs[Keys.eagerness] = s.eagerness
         prefs[Keys.onDeviceVad] = s.onDeviceVad
         prefs[Keys.vadSensitivityDb] = s.vadSensitivityDb
         prefs[Keys.inputTranscription] = s.inputTranscription
@@ -337,12 +370,14 @@ class SettingsRepository(private val context: Context) {
         val turnDetection = stringPreferencesKey("turn_detection")
         val vadThreshold = floatPreferencesKey("vad_threshold")
         val silenceMs = intPreferencesKey("silence_ms")
+        val eagerness = stringPreferencesKey("eagerness")
         val onDeviceVad = booleanPreferencesKey("on_device_vad")
         val vadSensitivityDb = floatPreferencesKey("vad_sensitivity_db")
         val inputTranscription = booleanPreferencesKey("input_transcription")
         val toolsEnabled = booleanPreferencesKey("tools_enabled")
         val nativeSearch = booleanPreferencesKey("native_search")
         val searchDefaultMigrated = booleanPreferencesKey("search_default_migrated")
+        val aoqTurnDetectionMigrated = booleanPreferencesKey("aoq_turn_detection_migrated")
         val handoffLogMigrated = booleanPreferencesKey("handoff_log_migrated")
         val conversationDefaultsV3 = booleanPreferencesKey("conversation_defaults_v3")
         val promptVersion = intPreferencesKey("prompt_catalog_version")

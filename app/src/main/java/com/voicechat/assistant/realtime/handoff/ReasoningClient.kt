@@ -90,9 +90,16 @@ class ReasoningClient(
         transcript: List<HandoffPrompt.Turn>,
         task: String,
         depth: String = "detailed",
+        reference: String? = null,
         onProgress: (Int) -> Unit = {},
     ): Result<ReasoningResult> {
-        val messages = HandoffPrompt.messages(transcript, task, config.contextTurns, depth)
+        val messages = HandoffPrompt.messages(
+            transcript,
+            task,
+            config.contextTurns,
+            depth,
+            reference,
+        )
         return stream(apiKey, config, messages, sections = true, onProgress)
     }
 

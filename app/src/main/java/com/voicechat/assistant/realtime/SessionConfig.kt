@@ -69,6 +69,23 @@ data class SessionConfig(
     val turnDetection: String = "semantic_vad",
     val vadThreshold: Float = 0.5f,
     val silenceMs: Int = 600,
+    /**
+     * Turn-taking patience for the semantic detectors (`semantic_vad`,
+     * `semantic_vad_ec`): `auto`, `low`, `medium` or `high`. Measured against
+     * the live API on 2026-12-09: the field is accepted on any value, never
+     * rejected, and is not echoed by `session.updated`, so a model may ignore
+     * it. It is the only turn-taking knob the semantic detectors take besides
+     * their acoustic fields, so it is exposed rather than assumed away.
+     */
+    val eagerness: String = "auto",
+    /**
+     * Language of the input transcription model. Blank leaves the vendor's
+     * auto-detection on, which mislabels short answers ("el pan" came back as
+     * "Ti arrotondiamo."), so both modes pin one: English for the assistant,
+     * Spanish for the tutor. This only affects the transcript the app stores
+     * and shows; the realtime model hears the audio itself.
+     */
+    val transcriptionLanguage: String = "",
     /** Gate captured audio on the device so silence is never billed. */
     val onDeviceVad: Boolean = true,
     /** Speech must exceed the measured noise floor by this many dB. */

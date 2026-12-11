@@ -308,7 +308,7 @@ class AppViewModel(application: Application) :
                 val turnDetection = if (current.turnDetection in info.turnDetectionOptions) {
                     current.turnDetection
                 } else {
-                    info.defaultTurnDetection
+                    info.defaultTurnDetectionFor(transport)
                 }
                 if (transport != current.transport ||
                     voice != current.voice ||
@@ -657,10 +657,17 @@ class AppViewModel(application: Application) :
             }
             val voice = info.resolveVoice(after.voice, ConversationMode.ASSISTANT)
             val tutorVoice = info.resolveVoice(after.tutorVoice, ConversationMode.SPANISH_TUTOR)
-            val turnDetection = if (after.turnDetection in info.turnDetectionOptions) {
-                after.turnDetection
-            } else {
-                info.defaultTurnDetection
+            val turnDetection = when {
+                after.turnDetection !in info.turnDetectionOptions ->
+                    info.defaultTurnDetectionFor(transport)
+                // Entering AOQ adopts its default detector, but only while the
+                // user is still on the previous transport's default.
+                transport != before.transport &&
+                    transport == TransportKind.AOQ &&
+                    after.turnDetection == info.defaultTurnDetectionFor(before.transport) ->
+                    info.defaultTurnDetectionFor(transport)
+
+                else -> after.turnDetection
             }
             if (transport != after.transport ||
                 voice != after.voice ||
@@ -1080,6 +1087,11 @@ class AppViewModel(application: Application) :
         val current = settings.value
         val tutor = _mode.value == ConversationMode.SPANISH_TUTOR
         val modelInfo = current.modelInfo
+        val transport = if (current.transport in modelInfo.supportedTransports) {
+            current.transport
+        } else {
+            TransportKind.WEBSOCKET
+        }
         val toolsEnabled = (current.toolsEnabled || tutor) && modelInfo.supportsTools
         val nativeSearch = !tutor && modelInfo.resolveNativeSearch(current.nativeSearch, toolsEnabled)
         val handoff = buildHandoff(current, toolsEnabled)
@@ -1097,11 +1109,7 @@ class AppViewModel(application: Application) :
             model = current.model,
             voice = modelInfo.resolveVoice(current.voiceFor(_mode.value), _mode.value),
             instructions = if (tutor) PromptCatalog.spanishTutor else current.instructions,
-            transport = if (current.transport in modelInfo.supportedTransports) {
-                current.transport
-            } else {
-                TransportKind.WEBSOCKET
-            },
+            transport = transport,
             apiKey = current.apiKey,
             host = current.host,
             workspaceId = current.workspaceId,
@@ -1109,14 +1117,20 @@ class AppViewModel(application: Application) :
             turnDetection = if (current.turnDetection in modelInfo.turnDetectionOptions) {
                 current.turnDetection
             } else {
-                modelInfo.defaultTurnDetection
+                modelInfo.defaultTurnDetectionFor(transport)
             },
             vadThreshold = current.vadThreshold,
             silenceMs = current.silenceMs,
+            eagerness = current.eagerness,
             onDeviceVad = current.onDeviceVad,
             vadSensitivityDb = current.vadSensitivityDb,
             inputTranscription = current.inputTranscription || tutor,
             transcriptionModel = modelInfo.transcriptionModel,
+            // Both modes pin a language: auto-detection labelled "el pan" and
+            // "huevo" as Italian and English, which corrupted the chat and the
+            // learning record. The assistant is English by default, the lesson
+            // is Spanish practice.
+            transcriptionLanguage = if (tutor) "es" else "en",
             toolsJson = if (toolsEnabled) {
                 container.tools.definitions(
                     includeWebSearch = !nativeSearch,
@@ -1254,6 +1268,7 @@ private fun AppSettings.sessionKey(): List<Any> = listOf(
     turnDetection,
     vadThreshold,
     silenceMs,
+    eagerness,
     onDeviceVad,
     vadSensitivityDb,
     inputTranscription,

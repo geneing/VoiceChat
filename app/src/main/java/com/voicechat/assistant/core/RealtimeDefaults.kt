@@ -24,6 +24,14 @@ data class ModelInfo(
     val defaultVoice: String,
     val turnDetectionOptions: List<String>,
     val defaultTurnDetection: String,
+    /**
+     * Turn detector AOQ opens with instead of [defaultTurnDetection]. AOQ hands
+     * capture to the vendor SDK and cannot run the on-device gate, and its
+     * semantic detector silently ignored short answers (two 2026-12-07 reports:
+     * 37–55 s of streamed audio, no `speech_started`), so Qwen Omni defaults to
+     * the acoustic `server_vad` there. `null` means "same as everywhere else".
+     */
+    val aoqDefaultTurnDetection: String? = null,
     val supportsTools: Boolean,
     val transcriptionModel: String,
     val supportedTransports: Set<TransportKind>,
@@ -41,6 +49,14 @@ data class ModelInfo(
      */
     val clonedVoices: List<ClonedVoice> = emptyList(),
 ) {
+    /** The turn detector a transport opens with, before any user choice. */
+    fun defaultTurnDetectionFor(transport: TransportKind): String =
+        if (transport == TransportKind.AOQ) {
+            aoqDefaultTurnDetection ?: defaultTurnDetection
+        } else {
+            defaultTurnDetection
+        }
+
     /** The clones enrolled for [mode], in the order Settings lists them. */
     fun clonesFor(mode: ConversationMode = ConversationMode.ASSISTANT): List<ClonedVoice> =
         clonedVoices.filter { it.mode == mode }
@@ -322,6 +338,7 @@ object RealtimeDefaults {
             ),
             turnDetectionOptions = listOf("semantic_vad", "semantic_vad_ec", "server_vad"),
             defaultTurnDetection = "semantic_vad",
+            aoqDefaultTurnDetection = "server_vad",
             supportsTools = true,
             transcriptionModel = "qwen3-asr-flash-realtime",
             supportedTransports = TransportKind.entries.toSet(),

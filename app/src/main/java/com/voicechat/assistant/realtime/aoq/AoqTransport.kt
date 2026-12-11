@@ -107,9 +107,6 @@ class AoqTransport(
     private var sessionConfigured = false
 
     @Volatile
-    private var voipMode = true
-
-    @Volatile
     private var mediaEnabled = false
 
     @Volatile
@@ -139,7 +136,9 @@ class AoqTransport(
         val createConfig = AoqCreateConfig().apply {
             this.workDir = workDir.absolutePath
             enableDumpAudio = false
-            isBTScoMode = false
+            // The SCO link is what makes a Bluetooth headset's microphone
+            // available in VoIP mode; the SDK owns it when this flag is on.
+            isBTScoMode = hasBluetoothAudio()
         }
 
         val created = try {
@@ -333,7 +332,10 @@ class AoqTransport(
         if (!captureStarted) {
             val config = AoqAudioCaptureConfig().apply {
                 isExternal = false
-                isVoipMode = voipMode
+                // VoIP is the communication mode: it is the one with the
+                // platform echo canceller and the SCO/headset route (see
+                // [startPlayer]).
+                isVoipMode = true
                 channel = 1
             }
             val code = runCatching { current.startAudioCapture(config) }.getOrDefault(-1)
@@ -373,12 +375,14 @@ class AoqTransport(
         val current = engine ?: return
         if (speakerMuted || playerStarted) return
         val externalOutput = hasExternalAudioOutput()
-        // Media mode follows the platform route (Bluetooth A2DP / USB / speaker).
-        // VoIP mode is only needed for the loudspeaker, where hardware AEC keeps
-        // the assistant's own voice out of the microphone.
-        voipMode = !externalOutput
+        // Always VoIP (communication) audio, never media mode. Media mode
+        // followed a Bluetooth/car output but captured without echo
+        // cancellation: the microphone heard the assistant, the server
+        // transcribed it as a user turn and the model answered its own words
+        // (2026-12-10). VoIP is what gives the hardware echo canceller, and with
+        // a headset the SCO microphone, so barge-in can stay instant.
         val config = AoqAudioPlaybackConfig().apply {
-            isVoipMode = voipMode
+            isVoipMode = true
             isDefaultSpeaker = !externalOutput
             // The SDK renders the stream itself: its playout clock is the only
             // source for the frames, so it cannot be sped up locally.
@@ -391,7 +395,7 @@ class AoqTransport(
             return
         }
         playerStarted = true
-        val speaker = if (voipMode) {
+        val speaker = if (!externalOutput) {
             runCatching { current.enableSpeakerphone(true) }.getOrDefault(-1)
         } else {
             -1
@@ -399,7 +403,7 @@ class AoqTransport(
         AppLog.info(
             LogCategory.AUDIO,
             "AOQ player started",
-            "externalOutput=$externalOutput voip=$voipMode speakerphone=$speaker " +
+            "externalOutput=$externalOutput voip=true speakerphone=$speaker " +
                 "enabled=${runCatching { current.isSpeakerphoneEnabled }.getOrDefault(false)} " +
                 "outputs=[${describeOutputs()}]",
         )
@@ -455,6 +459,18 @@ class AoqTransport(
 
                 else -> false
             }
+        }
+    }.getOrDefault(false)
+
+    /** Bluetooth output present: the SDK manages the SCO link for its microphone. */
+    private fun hasBluetoothAudio(): Boolean = runCatching {
+        val manager = appContext.getSystemService(android.media.AudioManager::class.java)
+            ?: return false
+        manager.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any { device ->
+            device.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                device.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                device.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                device.type == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
         }
     }.getOrDefault(false)
 

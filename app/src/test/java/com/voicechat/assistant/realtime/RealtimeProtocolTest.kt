@@ -275,8 +275,29 @@ class SessionPayloadsTest {
         assertTrue(json.contains("call get_news once for any request about the news"))
         assertTrue(json.contains("Never route a news request to deep_reasoning"))
         assertTrue(json.contains("News, headlines and the market are never its job"))
-        assertTrue(json.contains("For current information other than news"))
-        assertTrue(!json.contains("For current information, news, web search"))
+        // The reasoner's own search index can be weeks stale, so live lookups
+        // are grounded with the app's search and page text.
+        assertTrue(json.contains("grounds a live-facts task with its own search results"))
+        assertTrue(json.contains("keeps news with get_news"))
+    }
+
+    @Test
+    fun `pages can be fetched and live handoffs are grounded`() {
+        val json = SessionPayloads.sessionUpdate(
+            config.copy(
+                toolsJson = ToolDefinitions.json(includeWebSearch = true, includeHandoff = true),
+                handoff = HandoffConfig(model = "qwen3.8-flash", nativeWebSearch = true),
+            ),
+        )
+        assertTrue(json.contains("\"name\":\"fetch_url\""))
+        assertTrue(json.contains("a list, a table or what a page " +
+            "says today is only on the page"))
+        assertTrue(json.contains("Never say a page cannot be accessed without calling it first"))
+        assertTrue(json.contains("is grounded with the app's own"))
+        assertTrue(json.contains("Open the most relevant result with " +
+            "fetch_url when the answer needs the page itself"))
+        assertTrue(!json.contains("get_ai_papers"))
+        assertTrue(json.contains("grounds a live-facts task with its own search results"))
     }
 
     @Test
@@ -372,6 +393,45 @@ class SessionPayloadsTest {
         assertTrue(webrtc.contains("\"voice\":\"${RealtimeDefaults.CLONED_OMNI_VOICE}\""))
         assertTrue(webrtc.contains("\"instructions\""))
         assertTrue(webrtc.contains("\"tools\""))
+    }
+
+    @Test
+    fun `semantic turn patience travels only to the semantic detectors`() {
+        val semantic = SessionPayloads.sessionUpdate(
+            config.copy(turnDetection = "semantic_vad", eagerness = "high"),
+        )
+        assertTrue(semantic.contains("\"eagerness\":\"high\""))
+
+        val acoustic = SessionPayloads.sessionUpdate(
+            config.copy(turnDetection = "server_vad", eagerness = "high"),
+        )
+        assertFalse(acoustic.contains("\"eagerness\""))
+        assertTrue(acoustic.contains("\"threshold\":0.4"))
+
+        val smart = SessionPayloads.sessionUpdate(
+            config.copy(turnDetection = "smart_turn_v2", eagerness = "high"),
+        )
+        assertFalse(smart.contains("\"eagerness\""))
+        assertFalse(smart.contains("\"threshold\""))
+    }
+
+    @Test
+    fun `each mode pins its transcription language`() {
+        val tutor = SessionPayloads.sessionUpdate(
+            config.copy(spanishTutor = true, transcriptionLanguage = "es"),
+        )
+        assertTrue(
+            tutor.contains(
+                "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\",\"language\":\"es\"}",
+            ),
+        )
+
+        val assistant = SessionPayloads.sessionUpdate(config.copy(transcriptionLanguage = "en"))
+        assertTrue(assistant.contains("\"language\":\"en\""))
+
+        // Blank keeps the vendor's auto-detection for any other caller.
+        val auto = SessionPayloads.sessionUpdate(config)
+        assertFalse(auto.contains("\"language\":\""))
     }
 
     @Test

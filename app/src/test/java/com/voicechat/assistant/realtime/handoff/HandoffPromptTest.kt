@@ -44,6 +44,21 @@ class HandoffPromptTest {
     }
 
     @Test
+    fun `live material rides in the dossier before the task`() {
+        val dossier = HandoffPrompt.messages(
+            transcript,
+            "what are the trending papers",
+            2,
+            reference = """{"as_of":"2026-12-09","search_results":[{"title":"Top papers"}]}""",
+        ).last().text
+
+        assertTrue(dossier.contains("Live material the app fetched"))
+        assertTrue(dossier.contains("\"title\":\"Top papers\""))
+        assertTrue(dossier.indexOf("Live material") < dossier.indexOf("Task:"))
+        assertTrue(dossier.indexOf("second question") < dossier.indexOf("Live material"))
+    }
+
+    @Test
     fun `request body streams with a thinking budget`() {
         val config = HandoffConfig(model = "qwen-flash", thinkingBudget = 2_048)
         val body = Json.parseToJsonElement(
