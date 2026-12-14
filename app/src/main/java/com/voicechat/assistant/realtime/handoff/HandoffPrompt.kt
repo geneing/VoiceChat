@@ -1,5 +1,8 @@
 package com.voicechat.assistant.realtime.handoff
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -35,7 +38,10 @@ object HandoffPrompt {
         assistant reads your answer and speaks it.
 
         Work the task out properly. Be correct and complete, show the essential
-        steps, and never invent facts, sources or tool results. When the task
+        steps, and never invent facts, sources or tool results. You have tools
+        (web_search, fetch_url and lookups): use them yourself for a summary of
+        a specific book, film, paper or article, current facts, prices or a
+        page's contents instead of refusing or guessing. When the task
         needs information you do not have, say exactly what is missing instead of
         guessing. When the app attached live material, treat it as the only
         source of current facts: use its dates, numbers and links, prefer it over
@@ -99,27 +105,40 @@ object HandoffPrompt {
         return listOf(Turn("system", SYSTEM), Turn("user", dossier))
     }
 
-    /** OpenAI-compatible streaming body for `/chat/completions`. */
-    fun requestBody(config: HandoffConfig, messages: List<Turn>): String = buildJsonObject {
-        put("model", config.resolvedModel)
-        putJsonArray("messages") {
-            messages.forEach { message ->
+    /** One wire message; tool rounds append raw assistant/tool objects alongside these. */
+    fun messageJson(message: Turn): JsonObject = buildJsonObject {
+        put("role", message.role)
+        if (message.images.isEmpty()) put("content", message.text) else putJsonArray("content") {
+            addJsonObject { put("type", "text"); put("text", message.text) }
+            message.images.forEach { image ->
                 addJsonObject {
-                    put("role", message.role)
-                    if (message.images.isEmpty()) put("content", message.text) else putJsonArray("content") {
-                        addJsonObject { put("type", "text"); put("text", message.text) }
-                        message.images.forEach { image ->
-                            addJsonObject {
-                                put("type", "image_url")
-                                putJsonObject("image_url") { put("url", "data:image/jpeg;base64,$image") }
-                            }
-                        }
-                    }
+                    put("type", "image_url")
+                    putJsonObject("image_url") { put("url", "data:image/jpeg;base64,$image") }
                 }
             }
         }
+    }
+
+    /** OpenAI-compatible streaming body for `/chat/completions`. */
+    fun requestBody(config: HandoffConfig, messages: List<Turn>, toolsJson: String? = null): String =
+        requestBodyRaw(config, messages.map { messageJson(it) }, toolsJson)
+
+    /**
+     * Body for raw wire messages (tool rounds). [toolsJson] is a JSON array of
+     * OpenAI function definitions; when present the app tools supersede the
+     * endpoint's native search, so `enable_search` is left out.
+     */
+    fun requestBodyRaw(config: HandoffConfig, rawMessages: List<JsonObject>, toolsJson: String? = null): String = buildJsonObject {
+        put("model", config.resolvedModel)
+        putJsonArray("messages") { rawMessages.forEach { add(it) } }
         put("stream", true)
-        if (config.nativeWebSearch && config.modelInfo.supportsNativeSearch) put("enable_search", true)
+        val tools = toolsJson?.takeIf { it.isNotBlank() }
+        if (tools != null) {
+            put("tools", Json.parseToJsonElement(tools))
+            put("tool_choice", "auto")
+        } else if (config.nativeWebSearch && config.modelInfo.supportsNativeSearch) {
+            put("enable_search", true)
+        }
         putJsonObject("stream_options") { put("include_usage", true) }
         when (config.modelInfo.thinkingMode) {
             // Only hybrid models take a budget; the others reject or ignore it.

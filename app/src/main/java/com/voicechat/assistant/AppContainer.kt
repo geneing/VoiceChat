@@ -11,6 +11,7 @@ import com.voicechat.assistant.tutor.TutorStore
 import com.voicechat.assistant.realtime.RealtimeTransport
 import com.voicechat.assistant.realtime.aoq.AoqTransport
 import com.voicechat.assistant.realtime.handoff.ReasoningClient
+import com.voicechat.assistant.realtime.tools.ToolDefinitions
 import com.voicechat.assistant.realtime.tools.ToolRegistry
 import com.voicechat.assistant.realtime.webrtc.WebRtcTransport
 import com.voicechat.assistant.realtime.ws.WebSocketTransport
@@ -78,8 +79,20 @@ class AppContainer(context: Context) {
         ToolRegistry(appContext, apiClient, memory = memory, tutorMemory = tutorMemory, tutorProgress = tutorProgress)
     }
 
-    /** Higher-reasoning text model consulted for hard turns. */
-    val reasoner: ReasoningClient by lazy { ReasoningClient(apiClient) }
+    /**
+     * Higher-reasoning text model consulted for hard turns. Every call it
+     * makes carries the app's information tools, executed by [tools], so it
+     * can search and fetch instead of answering from memory.
+     */
+    val reasoner: ReasoningClient by lazy {
+        ReasoningClient(
+            apiClient,
+            toolDefinitionsJson = ToolDefinitions.reasoningJson(),
+            toolExecutor = { config, name, arguments ->
+                tools.execute(name, arguments, config.searchProvider)
+            },
+        )
+    }
 
     val tutorLearning by lazy { com.voicechat.assistant.tutor.TutorLearning(reasoner, tutorProgress) }
 

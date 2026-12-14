@@ -433,8 +433,7 @@ class AppViewModel(application: Application) :
 
     fun sendText(raw: String) {
         val typed = raw.trim()
-        liveWanted = false
-        // A typed control command follows the same cold-microphone policy as a text turn.
+        // A typed control command is an explicit mode switch, not a text turn.
         val command = ConversationMode.command(typed)
         if (command != null) {
             stopLive()
@@ -449,11 +448,9 @@ class AppViewModel(application: Application) :
             return
         }
         launchInput {
-            // Mic off only: a typed turn must not interrupt voice playback or
-            // cancel the response still streaming. The reasoning model answers
-            // this turn on its own; the voice session is only synced afterwards.
-            session.stopMicForTypedTurn()
-            VoiceForegroundService.stop(getApplication<Application>())
+            // A typed turn touches no audio and opens no session: the mic,
+            // playback, the foreground service and live mode stay exactly as
+            // the user left them. Only the reasoning model answers.
             val chatId = ensureChatId()
             val prepared = prepareOutgoing(typed, attachments)
             if (prepared.images.size != attachments.count { it.kind == AttachmentKind.IMAGE }) {
@@ -479,14 +476,6 @@ class AppViewModel(application: Application) :
                 _uiEvents.tryEmit("Add your Qwen API key in Settings first.")
                 return@launchInput
             }
-            val result = ensureSession(config)
-            if (result.isFailure) {
-                _uiEvents.tryEmit(
-                    result.exceptionOrNull()?.message ?: "Could not open the realtime session.",
-                )
-                return@launchInput
-            }
-            liveWanted = false
             val typedReasoning = buildTypedReasoning(settings.value)
             session.sendText(
                 text = MemoryPrompt.withTurnContext(
@@ -496,6 +485,9 @@ class AppViewModel(application: Application) :
                 images = prepared.images,
                 typedReasoning = typedReasoning,
                 userInput = typed,
+                apiKey = config.apiKey,
+                instructions = config.instructions,
+                searchProvider = config.searchProvider,
             )
                 .onFailure { error ->
                     if (error !is CancellationException) {
@@ -1075,17 +1067,6 @@ class AppViewModel(application: Application) :
         }
     }
 
-    private suspend fun ensureSession(config: SessionConfig): Result<Unit> {
-        val state = session.state.value
-        val current = session.currentConfig()
-        return if (state.connected && current == config) {
-            Result.success(Unit)
-        } else {
-            val live = state.liveEnabled
-            session.start(config, live = live)
-        }
-    }
-
     private fun buildConfig(): SessionConfig {
         val current = settings.value
         val tutor = _mode.value == ConversationMode.SPANISH_TUTOR
@@ -1177,6 +1158,7 @@ class AppViewModel(application: Application) :
             priceInputPerMillion = current.handoffPriceInputPerMillion,
             priceOutputPerMillion = current.handoffPriceOutputPerMillion,
             nativeWebSearch = true,
+            searchProvider = current.searchProvider,
         )
     }
 
@@ -1190,6 +1172,7 @@ class AppViewModel(application: Application) :
             priceInputPerMillion = current.handoffPriceInputPerMillion,
             priceOutputPerMillion = current.handoffPriceOutputPerMillion,
             nativeWebSearch = true,
+            searchProvider = current.searchProvider,
         )
     }
 
@@ -1213,6 +1196,7 @@ class AppViewModel(application: Application) :
                 ),
                 priceInputPerMillion = current.handoffPriceInputPerMillion,
                 priceOutputPerMillion = current.handoffPriceOutputPerMillion,
+                searchProvider = current.searchProvider,
             ),
         )
     }

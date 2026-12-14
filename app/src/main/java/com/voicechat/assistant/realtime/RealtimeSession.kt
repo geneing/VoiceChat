@@ -253,6 +253,8 @@ class RealtimeSession(
         val config: HandoffConfig,
         val apiKey: String,
         val context: List<HandoffPrompt.Turn>,
+        val instructions: String = "",
+        val searchProvider: SearchProvider = SearchProvider.EXA,
     )
 
     /** One composed digest, shared by every call that asks while it runs. */
@@ -664,12 +666,23 @@ class RealtimeSession(
     /**
      * Answer typed turns directly with the reasoning model and add the finished
      * exchange to the realtime conversation for future voice turns.
+     *
+     * A typed turn touches no audio and needs no session: it never opens one,
+     * never starts or stops the microphone, never cancels or mutes a voice
+     * response, and never changes voice status. The caller passes the current
+     * settings snapshot (api key, instructions, search provider); the session
+     * config is only a fallback. The finished exchange is remembered in the
+     * transcript — folded into the next session open by `resumeInstructions`
+     * — and synced live only when a connected session happens to exist.
      */
     suspend fun sendText(
         text: String,
         images: List<String> = emptyList(),
         typedReasoning: HandoffConfig? = null,
         userInput: String = text,
+        apiKey: String = "",
+        instructions: String = "",
+        searchProvider: SearchProvider? = null,
     ): Result<Unit> {
         if (typedReasoning == null || reasoner == null) return Result.failure(IllegalStateException(
             "The reasoning model is not configured."
@@ -678,28 +691,14 @@ class RealtimeSession(
             "The configured reasoning model cannot receive image attachments."
         ))
         val pending: PendingHandoff? = mutex.withLock {
-            val activeTransport = transport
-            if (activeTransport == null || activeTransport.state.value != TransportState.CONNECTED) {
-                return Result.failure(IllegalStateException("Session is not connected."))
-            }
-            // A typed turn never takes over the voice turn state machine: no
-            // response cancel, no finishTurn, no beginTurn (which mutes the
-            // speaker and resets the voice buffer). Only the microphone
-            // stops — voice input starts only from the sound-wave button —
-            // so a voice answer still playing keeps playing and draining.
-            stopMicOnlyLocked()
             observePhoneConfirmation(userInput)
-            cancelSpeculation("typed turn")
-            if (!responding) {
-                _state.update {
-                    it.copy(
-                        status = LiveStatus.THINKING,
-                        assistantPartial = "",
-                        speechActive = false,
-                    )
-                }
-            }
-            PendingHandoff(typedReasoning, config?.apiKey.orEmpty(), transcript.toList())
+            PendingHandoff(
+                typedReasoning,
+                apiKey.takeIf { it.isNotBlank() } ?: config?.apiKey.orEmpty(),
+                transcript.toList(),
+                instructions.takeIf { it.isNotBlank() } ?: config?.instructions.orEmpty(),
+                searchProvider ?: config?.searchProvider ?: SearchProvider.EXA,
+            )
         }
         val handoffConfig = pending ?: return Result.failure(IllegalStateException("Reasoning is unavailable."))
         val reasonerClient = reasoner
@@ -722,7 +721,7 @@ class RealtimeSession(
             // the reasoner has no usable live source, so the app searches and
             // fetches the page before asking it.
             val reference = if (HandoffRouter.isLiveLookupTask(text)) {
-                runCatching { tools.liveReference(text, config?.searchProvider ?: SearchProvider.EXA) }
+                runCatching { tools.liveReference(text, handoffConfig.searchProvider) }
                     .onFailure { error ->
                         if (error is CancellationException) throw error
                         AppLog.warn(LogCategory.HANDOFF, "Live material unavailable", error.message)
@@ -737,12 +736,13 @@ class RealtimeSession(
                 handoffConfig.config.contextTurns,
                 reference = reference.takeIf { it.isNotBlank() },
             ).last().text
-            val instructions = config?.instructions.orEmpty() + "\n\n" + readMemory() +
+            val instructions = handoffConfig.instructions + "\n\n" + readMemory() +
                 "\nAnswer the user's latest typed message directly. Use the conversation for context. " +
-                "Do not pretend to operate device tools. When search is available use it for current facts. " +
-                "For a summary, review, plot or recommendation of a specific book, film, paper or article, " +
-                "base the answer on the fetched material attached above when there is any: do not say you " +
-                "lack reliable information about the work without using it."
+                "Do not pretend to operate device tools. You have search tools (web_search, fetch_url): " +
+                "use them for current facts, and for a summary, review, plot or recommendation of a " +
+                "specific book, film, paper or article search for the work by title and author first — " +
+                "never say you lack reliable information about a work without searching for it. " +
+                "Fetched material attached above, when there is any, is also evidence to use."
             val result = reasonerClient.complete(
                 apiKey = handoffConfig.apiKey,
                 config = handoffConfig.config,
@@ -763,14 +763,9 @@ class RealtimeSession(
             return Result.failure(CancellationException("Deep reasoning cancelled."))
         }
         val answer = outcome.getOrElse { error ->
-            mutex.withLock {
-                _state.update {
-                    it.copy(
-                        handoff = null,
-                        status = if (responding) it.status else LiveStatus.IDLE,
-                    )
-                }
-            }
+            // Clear only the typed turn's own handoff indicator; voice status
+            // belongs to the voice turn and is left exactly as it was.
+            _state.update { it.copy(handoff = null) }
             return Result.failure(error)
         }
         return mutex.withLock {
@@ -802,7 +797,10 @@ class RealtimeSession(
         val answer = pending.answer
         rememberTurn("user", pending.question)
         rememberTurn("assistant", answer.answer)
-        val active = transport
+        // Sync live only into a session that is already connected. With no
+        // session (the normal typed-only case) the remembered transcript
+        // above carries the exchange into the next session open instead.
+        val active = transport?.takeIf { it.state.value == TransportState.CONNECTED }
         if (active != null && !active.send(SessionPayloads.typedExchangeContext(pending.question, answer.answer))) {
             AppLog.warn(LogCategory.SESSION, "Could not sync typed exchange to voice session")
             listener.onError("The typed answer was saved, but could not be added to the current voice session.")
@@ -814,12 +812,7 @@ class RealtimeSession(
             usage = answer.usage,
             costUsd = CostCalculator.cost(answer.usage, pending.config.priceInputPerMillion, pending.config.priceOutputPerMillion),
         ), false)
-        _state.update {
-            it.copy(
-                handoff = null,
-                status = if (liveEnabled) LiveStatus.LISTENING else LiveStatus.IDLE,
-            )
-        }
+        _state.update { it.copy(handoff = null) }
     }
 
     /** Deliver typed answers that finished while a voice response was streaming. */
@@ -861,35 +854,6 @@ class RealtimeSession(
 
     suspend fun setLiveMode(enabled: Boolean) = mutex.withLock {
         applyLiveMode(enabled)
-    }
-
-    /**
-     * Stop the microphone for a typed turn without touching voice output:
-     * no playback interrupt, no response cancel, no speaker mute. A typed
-     * question is answered by the reasoning model alone, so sending one must
-     * not silence a voice answer that is still playing. Explicitly leaving
-     * live mode ([setLiveMode]) keeps the old interrupt behaviour.
-     */
-    suspend fun stopMicForTypedTurn() = mutex.withLock {
-        stopMicOnlyLocked()
-    }
-
-    /** Mic off, speculation off; playback, the in-flight response and its buffer stay untouched. */
-    private fun stopMicOnlyLocked() {
-        if (!liveEnabled) return
-        liveEnabled = false
-        listener.onUserTranscriptPartial("")
-        cancelSpeculation("typed turn")
-        transport?.setMicEnabled(false)
-        _state.update {
-            it.copy(
-                liveEnabled = false,
-                status = if (responding) it.status else LiveStatus.IDLE,
-                micLevel = 0f,
-                speechActive = false,
-            )
-        }
-        AppLog.info(LogCategory.SESSION, "Microphone stopped for typed turn; playback untouched")
     }
 
     suspend fun interrupt() = mutex.withLock {

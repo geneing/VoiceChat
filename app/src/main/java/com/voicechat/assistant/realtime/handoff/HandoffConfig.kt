@@ -1,5 +1,7 @@
 package com.voicechat.assistant.realtime.handoff
 
+import com.voicechat.assistant.data.model.SearchProvider
+
 /**
  * Snapshot of the deep-reasoning handoff for one session. A `null` value on
  * [com.voicechat.assistant.realtime.SessionConfig] means the session runs
@@ -19,6 +21,12 @@ data class HandoffConfig(
     val priceInputPerMillion: Double = 0.0,
     val priceOutputPerMillion: Double = 0.0,
     val nativeWebSearch: Boolean = false,
+    /**
+     * Provider for the app tools every reasoning call carries (see
+     * `ReasoningClient`). Snapshotted per call so a settings change applies
+     * to the next call without restarting anything.
+     */
+    val searchProvider: SearchProvider = SearchProvider.EXA,
 ) {
     val modelInfo: ReasoningModelInfo get() = ReasoningModels.info(model)
 

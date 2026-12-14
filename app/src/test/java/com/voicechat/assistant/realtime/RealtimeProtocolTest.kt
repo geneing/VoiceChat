@@ -239,6 +239,20 @@ class SessionPayloadsTest {
     }
 
     @Test
+    fun `reasoning model tools are information only`() {
+        val json = ToolDefinitions.reasoningJson()
+        assertTrue(json.contains("\"name\":\"web_search\""))
+        assertTrue(json.contains("\"name\":\"fetch_url\""))
+        assertTrue(json.contains("\"name\":\"get_weather\""))
+        assertTrue(!json.contains("\"name\":\"deep_reasoning\""))
+        assertTrue(!json.contains("\"name\":\"get_news\""))
+        assertTrue(!json.contains("\"name\":\"call_phone\""))
+        assertTrue(!json.contains("\"name\":\"start_navigation\""))
+        assertTrue(!json.contains("\"name\":\"switch_conversation_mode\""))
+        assertTrue(!json.contains("\"name\":\"remember_fact\""))
+    }
+
+    @Test
     fun `native search gets current information instruction`() {
         val json = SessionPayloads.sessionUpdate(
             config.copy(

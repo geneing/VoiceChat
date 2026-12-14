@@ -1,10 +1,13 @@
 package com.voicechat.assistant.realtime.tools
 
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -401,6 +404,31 @@ object ToolDefinitions {
 
     /** Convenience for callers that do not care about the distinction. */
     val all: String by lazy { json(includeWebSearch = true) }
+
+    /**
+     * Tools offered to the reasoning model on every chat-completions call, so
+     * it can look things up itself (a book summary, a price, a page) instead
+     * of answering from memory or refusing. Read-only information tools only,
+     * all executed by [ToolRegistry.execute]: device actions (navigation,
+     * calls, playback, mode switch) need the realtime session's confirmation
+     * and handoff flow, `get_news`/`deep_reasoning` are executed by the
+     * session itself, and the memory tools are already injected app-side.
+     */
+    val reasoningToolNames: Set<String> = setOf(
+        "get_current_datetime", "get_location", "get_weather",
+        "find_nearby", "get_trip_eta",
+        "web_search", "fetch_url", "get_reddit_briefing", "save_for_later",
+    )
+
+    fun reasoningJson(): String {
+        val all = Json.parseToJsonElement(json(includeWebSearch = true)).jsonArray
+        return buildJsonArray {
+            all.filter { element ->
+                (element as? JsonObject)?.get("function")?.let { it as? JsonObject }
+                    ?.get("name")?.jsonPrimitive?.content in reasoningToolNames
+            }.forEach { add(it) }
+        }.toString()
+    }
 
     const val HANDOFF_NAME = "deep_reasoning"
     const val NEWS_NAME = "get_news"

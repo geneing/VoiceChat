@@ -4,6 +4,7 @@ import com.voicechat.assistant.BuildConfig
 import com.voicechat.assistant.core.AppLog
 import com.voicechat.assistant.core.LogCategory
 import com.voicechat.assistant.data.model.TokenUsage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -11,11 +12,17 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -47,10 +54,19 @@ data class ReasoningResult(
  * Streams a completion from the higher-reasoning text model over the
  * OpenAI-compatible endpoint. The realtime session is only ever the *client* of
  * this service, so no OkHttp type escapes into the session state machine.
+ *
+ * Every call carries the app's information tools when [toolDefinitionsJson] and
+ * [toolExecutor] are wired: the model can search, fetch and look up facts
+ * itself (a book summary, a price, a page) instead of answering from memory
+ * or refusing. Tool rounds append the assistant `tool_calls` and the `tool`
+ * results and call again, up to [MAX_TOOL_ROUNDS] of them; usage is summed
+ * across rounds so billing sees every request the provider charges for.
  */
 class ReasoningClient(
     private val client: OkHttpClient,
     private val endpoint: String = BuildConfig.QWEN_OPENAI_BASE,
+    private val toolDefinitionsJson: String? = null,
+    private val toolExecutor: (suspend (config: HandoffConfig, name: String, argumentsJson: String) -> String)? = null,
 ) {
 
     private val json = Json {
@@ -61,6 +77,8 @@ class ReasoningClient(
     private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
 
     val configured: Boolean get() = endpoint.isNotBlank()
+
+    private val toolsEnabled: Boolean get() = toolDefinitionsJson != null && toolExecutor != null
 
     /** Aborts every in-flight request; the awaiting suspensions then fail fast. */
     fun cancelAll() {
@@ -73,12 +91,21 @@ class ReasoningClient(
         apiKey: String,
         config: HandoffConfig,
         messages: List<HandoffPrompt.Turn>,
+    ): Request = requestRaw(apiKey, config, messages.map { HandoffPrompt.messageJson(it) })
+
+    private fun requestRaw(
+        apiKey: String,
+        config: HandoffConfig,
+        rawMessages: List<JsonObject>,
     ): Request = Request.Builder()
         .url(completionsUrl())
         .header("Authorization", "Bearer $apiKey")
         .post(
-            HandoffPrompt.requestBody(config, messages)
-                .toRequestBody("application/json; charset=utf-8".toMediaType()),
+            HandoffPrompt.requestBodyRaw(
+                config,
+                rawMessages,
+                toolsJson = toolDefinitionsJson.takeIf { toolsEnabled },
+            ).toRequestBody("application/json; charset=utf-8".toMediaType()),
         )
         .build()
 
@@ -121,6 +148,38 @@ class ReasoningClient(
         onProgress = {},
     )
 
+    private sealed interface Round {
+        val inputTokens: Int
+        val outputTokens: Int
+        val totalTokens: Int
+        val reasoningTokens: Int
+    }
+
+    private data class FinalRound(
+        val text: String,
+        override val inputTokens: Int,
+        override val outputTokens: Int,
+        override val totalTokens: Int,
+        override val reasoningTokens: Int,
+    ) : Round
+
+    private data class ToolRound(
+        val content: String,
+        val calls: List<ToolCallData>,
+        override val inputTokens: Int,
+        override val outputTokens: Int,
+        override val totalTokens: Int,
+        override val reasoningTokens: Int,
+    ) : Round
+
+    private data class ToolCallData(val id: String, val name: String, val arguments: String)
+
+    private class ToolCallAccumulator {
+        var id: String = ""
+        val name = StringBuilder()
+        val arguments = StringBuilder()
+    }
+
     private suspend fun stream(
         apiKey: String,
         config: HandoffConfig,
@@ -136,7 +195,125 @@ class ReasoningClient(
         if (apiKey.isBlank()) {
             return@withContext Result.failure(HandoffException("API key is not configured."))
         }
-        val request = request(apiKey, config, messages)
+        val startedAt = System.nanoTime()
+        val rawMessages = messages.map { HandoffPrompt.messageJson(it) }.toMutableList()
+        val reasoningAll = StringBuilder()
+        var inputTokens = 0
+        var outputTokens = 0
+        var totalTokens = 0
+        var reasoningTokens = 0
+        var toolRounds = 0
+
+        for (roundIndex in 0..MAX_TOOL_ROUNDS) {
+            val parsed = executeRound(apiKey, config, rawMessages, reasoningAll, onProgress)
+                .getOrElse { return@withContext Result.failure(it) }
+            inputTokens += parsed.inputTokens
+            outputTokens += parsed.outputTokens
+            totalTokens += parsed.totalTokens
+            reasoningTokens += parsed.reasoningTokens
+            when (parsed) {
+                is FinalRound -> {
+                    val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+                    onProgress(reasoningAll.length)
+                    val text = parsed.text.trim()
+                    val sectionsParsed = if (sections) {
+                        HandoffPrompt.parseSections(text)
+                    } else {
+                        HandoffPrompt.Sections(text, "")
+                    }
+                    if (sectionsParsed.answer.isBlank()) {
+                        return@withContext Result.failure(
+                            HandoffException("Deep reasoning returned an empty answer after ${elapsedMs}ms."),
+                        )
+                    }
+                    val total = if (totalTokens > 0) totalTokens else inputTokens + outputTokens
+                    AppLog.info(
+                        LogCategory.HANDOFF,
+                        "Reasoning answer ready",
+                        "model=${config.resolvedModel} ${elapsedMs}ms tokens=$total " +
+                            "reasoning=$reasoningTokens toolRounds=$toolRounds",
+                    )
+                    return@withContext Result.success(
+                        ReasoningResult(
+                            model = config.resolvedModel,
+                            answer = sectionsParsed.answer,
+                            summary = sectionsParsed.summary.ifBlank {
+                                HandoffPrompt.fallbackSummary(sectionsParsed.answer)
+                            },
+                            reasoning = reasoningAll.toString().trim(),
+                            usage = TokenUsage(
+                                inputTokens = inputTokens,
+                                outputTokens = outputTokens,
+                                totalTokens = total,
+                            ),
+                            reasoningTokens = reasoningTokens,
+                            elapsedMs = elapsedMs,
+                        ),
+                    )
+                }
+                is ToolRound -> {
+                    val executor = toolExecutor
+                    if (!toolsEnabled || executor == null || roundIndex == MAX_TOOL_ROUNDS) {
+                        return@withContext Result.failure(
+                            HandoffException("Deep reasoning asked for tools that are not available."),
+                        )
+                    }
+                    toolRounds++
+                    rawMessages.add(buildJsonObject {
+                        put("role", "assistant")
+                        if (parsed.content.isBlank()) {
+                            put("content", JsonNull)
+                        } else {
+                            put("content", parsed.content)
+                        }
+                        putJsonArray("tool_calls") {
+                            parsed.calls.forEach { call ->
+                                addJsonObject {
+                                    put("id", call.id)
+                                    put("type", "function")
+                                    putJsonObject("function") {
+                                        put("name", call.name)
+                                        put("arguments", call.arguments)
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    for (call in parsed.calls) {
+                        val resultText = try {
+                            executor(config, call.name, call.arguments)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            AppLog.warn(LogCategory.HANDOFF, "Reasoning tool failed", "${call.name}: ${error.message}")
+                            """{"ok":false,"error":"${error.message?.replace("\"", "'") ?: "tool failed"}"}"""
+                        }
+                        AppLog.info(
+                            LogCategory.HANDOFF,
+                            "Reasoning tool result",
+                            "${call.name} -> ${resultText.length} chars",
+                        )
+                        rawMessages.add(buildJsonObject {
+                            put("role", "tool")
+                            put("tool_call_id", call.id)
+                            put("content", resultText)
+                        })
+                    }
+                }
+            }
+        }
+        Result.failure(HandoffException("Deep reasoning exceeded its tool rounds."))
+    }
+
+    /** One HTTP round; failures are already mapped to [HandoffException]. */
+    private suspend fun executeRound(
+        apiKey: String,
+        config: HandoffConfig,
+        rawMessages: List<JsonObject>,
+        reasoningAll: StringBuilder,
+        onProgress: (Int) -> Unit,
+    ): Result<Round> {
+        val request = requestRaw(apiKey, config, rawMessages)
         val timeoutClient = client.newBuilder()
             .readTimeout(config.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
             .callTimeout(config.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
@@ -146,9 +323,8 @@ class ReasoningClient(
         // A barge-in cancels this coroutine; that must abort the HTTP call too
         // instead of leaving it streaming into a result nobody reads.
         val onCancel = coroutineContext.job.invokeOnCompletion { call.cancel() }
-        val startedAt = System.nanoTime()
         try {
-            call.execute().use { response ->
+            return call.execute().use { response ->
                 if (!response.isSuccessful) {
                     val detail = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
                     AppLog.warn(
@@ -156,39 +332,36 @@ class ReasoningClient(
                         "Reasoning request rejected",
                         "http=${response.code} ${errorMessage(detail)}",
                     )
-                    return@withContext Result.failure(
+                    return@use Result.failure(
                         HandoffException(httpMessage(response.code, errorMessage(detail))),
                     )
                 }
                 val source = response.body?.source()
-                    ?: return@withContext Result.failure(
+                    ?: return@use Result.failure(
                         HandoffException("Deep reasoning returned no response."),
                     )
                 coroutineContext.ensureActive()
-                parseStream(source, config.resolvedModel, startedAt, onProgress, sections)
+                parseRound(source, reasoningAll, onProgress)
             }
         } catch (error: IOException) {
             if (call.isCanceled() || !coroutineContext.isActive) {
-                Result.failure(HandoffException("Deep reasoning was cancelled.", cancelled = true))
-            } else {
-                AppLog.warn(LogCategory.HANDOFF, "Reasoning request failed", error.message)
-                Result.failure(HandoffException(timeoutOrNetworkMessage(error, config.timeoutMs)))
+                return Result.failure(HandoffException("Deep reasoning was cancelled.", cancelled = true))
             }
+            AppLog.warn(LogCategory.HANDOFF, "Reasoning request failed", error.message)
+            return Result.failure(HandoffException(timeoutOrNetworkMessage(error, config.timeoutMs)))
         } finally {
             onCancel.dispose()
             activeCalls.remove(call)
         }
     }
 
-    private fun parseStream(
+    private fun parseRound(
         source: BufferedSource,
-        model: String,
-        startedAt: Long,
+        reasoningAll: StringBuilder,
         onProgress: (Int) -> Unit,
-        sections: Boolean,
-    ): Result<ReasoningResult> {
+    ): Result<Round> {
         val answer = StringBuilder()
-        val reasoning = StringBuilder()
+        val toolCalls = sortedMapOf<Int, ToolCallAccumulator>()
         var inputTokens = 0
         var outputTokens = 0
         var totalTokens = 0
@@ -230,44 +403,42 @@ class ReasoningClient(
                 ?.takeIf { it !is JsonNull }
                 ?.jsonObject
                 ?: continue
-            delta["reasoning_content"]?.jsonPrimitive?.contentOrNull?.let { reasoning.append(it) }
+            delta["reasoning_content"]?.jsonPrimitive?.contentOrNull?.let { reasoningAll.append(it) }
             delta["content"]?.jsonPrimitive?.contentOrNull?.let { answer.append(it) }
-            if (reasoning.length - reportedAt >= 240) {
-                reportedAt = reasoning.length
-                onProgress(reasoning.length)
+            delta["tool_calls"]?.takeIf { it !is JsonNull }?.jsonArray?.forEach { element ->
+                val call = element.jsonObject
+                val index = call["index"]?.jsonPrimitive?.intOrNull ?: toolCalls.size
+                val acc = toolCalls.getOrPut(index) { ToolCallAccumulator() }
+                val id = call["id"]?.jsonPrimitive?.contentOrNull
+                if (!id.isNullOrBlank()) acc.id = id
+                val function = call["function"]?.takeIf { it !is JsonNull }?.jsonObject
+                function?.get("name")?.jsonPrimitive?.contentOrNull?.let { acc.name.append(it) }
+                function?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { acc.arguments.append(it) }
+            }
+            if (reasoningAll.length - reportedAt >= 240) {
+                reportedAt = reasoningAll.length
+                onProgress(reasoningAll.length)
             }
         }
 
-        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
-        onProgress(reasoning.length)
-        val text = answer.toString().trim()
-        val parsed = if (sections) HandoffPrompt.parseSections(text) else HandoffPrompt.Sections(text, "")
-        if (parsed.answer.isBlank()) {
-            return Result.failure(
-                HandoffException("Deep reasoning returned an empty answer after ${elapsedMs}ms."),
-            )
+        val calls = toolCalls.entries.mapNotNull { (index, acc) ->
+            val name = acc.name.toString().trim()
+            if (name.isEmpty()) {
+                null
+            } else {
+                ToolCallData(
+                    id = acc.id.ifBlank { "call_$index" },
+                    name = name,
+                    arguments = acc.arguments.toString().ifBlank { "{}" },
+                )
+            }
         }
-        if (totalTokens <= 0) totalTokens = inputTokens + outputTokens
-        val usage = TokenUsage(
-            inputTokens = inputTokens,
-            outputTokens = outputTokens,
-            totalTokens = totalTokens,
-        )
-        AppLog.info(
-            LogCategory.HANDOFF,
-            "Reasoning answer ready",
-            "model=$model ${elapsedMs}ms tokens=$totalTokens reasoning=$reasoningTokens",
-        )
         return Result.success(
-            ReasoningResult(
-                model = model,
-                answer = parsed.answer,
-                summary = parsed.summary.ifBlank { HandoffPrompt.fallbackSummary(parsed.answer) },
-                reasoning = reasoning.toString().trim(),
-                usage = usage,
-                reasoningTokens = reasoningTokens,
-                elapsedMs = elapsedMs,
-            ),
+            if (calls.isEmpty()) {
+                FinalRound(answer.toString(), inputTokens, outputTokens, totalTokens, reasoningTokens)
+            } else {
+                ToolRound(answer.toString(), calls, inputTokens, outputTokens, totalTokens, reasoningTokens)
+            },
         )
     }
 
@@ -284,7 +455,7 @@ class ReasoningClient(
         401, 403 -> "Deep reasoning key was rejected."
         404 -> "The reasoning model is not available on this workspace."
         429 -> "Deep reasoning is rate limited right now."
-        in 500..599 -> "Deep reasoning service is unavailable."
+        500, 502, 503, 504 -> "Deep reasoning service is unavailable."
         else -> "Deep reasoning failed (HTTP $code): $detail"
     }
 
@@ -295,5 +466,10 @@ class ReasoningClient(
         } else {
             "Deep reasoning could not be reached."
         }
+    }
+
+    private companion object {
+        /** Tool rounds per call, on top of the first request. Bounds cost and latency. */
+        const val MAX_TOOL_ROUNDS = 3
     }
 }

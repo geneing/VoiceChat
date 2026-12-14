@@ -46,12 +46,13 @@ The goal specification lives in `GOAL.md`. Treat it as the product contract.
    echo cancellation (see "Audio routing"), so the microphone does not hear the
    assistant and a `speech_started` is the user. Never weaken barge-in to work
    around echo; fix the audio mode instead.
-6. **Voice mode starts only from the sound-wave button.** Sending a typed
-   message while live stops the microphone first
-   (`RealtimeSession.stopMicForTypedTurn`), so text turns never leave a hot
-   mic — but mic-only: a typed turn never interrupts playback, cancels the
-   in-flight voice response or mutes the speaker. Do not start capture from
-   the composer's send action.
+6. **Voice mode starts only from the sound-wave button.** A typed turn
+   touches no audio at all: it does not stop or start the microphone, stop
+   the foreground service, open a session, interrupt playback, cancel the
+   in-flight voice response or mute the speaker — live mode stays exactly as
+   the user left it (the sound-wave button starts/stops it; an explicit typed
+   mode-switch command is a mode switch, not a text turn). Do not start
+   capture from the composer's send action.
 7. **No blocking work on the main thread.** Audio I/O, sockets, Room writes and
    tool execution go through coroutines or dedicated threads.
 8. **Never change turn detection on a live session.** The server rejects
@@ -480,7 +481,18 @@ as audio.
 - `ReasoningClient` — SSE over OkHttp; per-call cancellation (a cancelled
   coroutine is registered on its own `Call`, so a speculative call and a tool
   call never abort each other), error mapping (401/403/404/429), `usage` and
-  `completion_tokens_details.reasoning_tokens` from the final chunk.
+  `completion_tokens_details.reasoning_tokens` from the final chunk. **Every
+  reasoning call carries tools** (`ToolDefinitions.reasoningJson`, executed by
+  `ToolRegistry` via the executor wired in `AppContainer`): the read-only
+  information set (`web_search`, `fetch_url`, weather, location, datetime,
+  nearby/ETA, Reddit briefing, save_for_later) with a tool loop of up to 3
+  rounds and usage summed across rounds, so typed, handoff, speculative, news
+  digest and tutor-recap calls can all look facts up themselves. Device-action
+  tools stay session-only (they need its confirmation/handoff flow), as do
+  `get_news` and `deep_reasoning`; when app tools are sent, `enable_search`
+  is left out (the app tools supersede native search). The app-side
+  `liveReference` grounding below still runs first for classified tasks; the
+  tools are the model's own second way to fetch what it still needs.
 - `HandoffRouter` — deterministic scorer for typed pre-reasoning and for
   speculative voice warm starts.
 - `SpeculativeHandoff` — one warm call at a time, reused only when the tool's
@@ -502,14 +514,16 @@ Escalation has three triggers and one engine:
 2. **Typed, direct.** Every typed turn is answered by the configured reasoning
    model, regardless of the handoff heuristic. The answer is displayed directly
    and the completed exchange is added to the realtime voice context. The
-   typed path never enters the voice turn state machine: it stops the mic
-   only (`stopMicForTypedTurn`), and a typed answer that finishes while a
-   voice response is still streaming is queued and delivered right after that
-   response finishes (`pendingTyped`/`finishTurn`), so typing can neither
-   interrupt playback nor overwrite the voice bubble. Native web
-   search is enabled for documented supported models; Qwen 3.8 Flash/Max also
-   receive image attachments. Other reasoning models reject image attachments
-   with a visible error. Requests for on-device actions need voice tools.
+   typed path is audio-free and session-free: `AppViewModel.sendText` opens
+   no session and passes the fresh settings snapshot (api key, instructions,
+   search provider) into `RealtimeSession.sendText`, which needs no transport
+   and changes no voice status. The exchange is remembered in the transcript
+   (folded into the next session open by `resumeInstructions`) and synced
+   live only when a connected session already exists; a typed answer that
+   finishes while a voice response is still streaming is queued and delivered
+   right after that response finishes (`pendingTyped`/`finishTurn`), so
+   typing can neither interrupt playback nor overwrite the voice bubble.
+   Requests for on-device actions need voice tools.
 3. **Voice, speculative (default on).** On `input_audio_buffer` transcription
    completion, a transcript that clears the same bar as escalation warms a
    reasoning call while the realtime model composes its acknowledgement. If the
