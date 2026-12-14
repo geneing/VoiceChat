@@ -233,6 +233,8 @@ class SessionPayloadsTest {
         assertTrue(json.contains("web_search"))
         assertTrue(json.contains("Mandatory web search"))
         assertTrue(json.contains("call the web_search function before answering"))
+        assertTrue(json.contains("specific book, film, paper, article or podcast"))
+        assertTrue(json.contains("never say you do not have reliable"))
         assertTrue(!json.contains("enable_search"))
     }
 

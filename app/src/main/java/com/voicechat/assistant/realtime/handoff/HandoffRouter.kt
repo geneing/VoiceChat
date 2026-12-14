@@ -65,6 +65,41 @@ object HandoffRouter {
         RegexOption.IGNORE_CASE,
     )
 
+    /**
+     * A question about a specific published work: its summary, plot, author,
+     * ending, or a recommendation of one. The reasoner has no reliable memory
+     * of an arbitrary title and answers "I don't have reliable information"
+     * (measured for a book summary request), while the app's own search and
+     * page fetch return a synopsis it can ground on. Only short asks match: a
+     * long text is a pasted document to summarise, not a lookup.
+     */
+    private val WORK = Regex(
+        "\\b(summar\\w*|recap|plot)\\b[^.]{0,60}\\b(" +
+            "books?|novels?|memoirs?|biograph\\w*|papers?|articles?|essays?|" +
+            "films?|movies?|documentar\\w*|series|podcasts?|lectures?|talks?|plays?|poems?" +
+            ")\\b|" +
+            "\\b(who (wrote|is the author of)|author of|" +
+            "when (was|were)[^.]{0,40}\\b(published|released|written)\\b|" +
+            "publication (date|year)|" +
+            "ending of (the )?(books?|films?|movies?|novels?)|" +
+            "what happens (in|at the end of)[^.]{0,40}\\b(books?|novels?|films?|movies?)\\b)\\b|" +
+            "\\brecommend\\w*\\b[^.]{0,50}\\b(books?|novels?|films?|movies?|podcasts?|shows?|series|papers?)\\b|" +
+            "\\b(books?|novels?|films?|movies?) recommendations?\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** "Summarise Dune" / "give me a summary of The Left Hand of Darkness": a capitalised title, no work noun. */
+    private val TITLED_WORK = Regex(
+        "(?i:\\b(?:summar\\w*|recap))(\\s+of)?\\s+(me\\s+)?(the\\s+)?" +
+            "[A-Z][A-Za-z0-9'’.-]*(\\s+[A-Z][A-Za-z0-9'’.-]*){0,5}",
+    )
+
+    /** Titles of attached material ("Summarise The Attached Contract") are documents, not lookups. */
+    private val TITLED_BAD = Regex("\\b(this|attached|following|above)\\b", RegexOption.IGNORE_CASE)
+
+    /** Pasted documents to summarise are far longer than any lookup ask. */
+    private const val WORK_MAX_CHARS = 400
+
     private val URL = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
 
     fun shouldEscalate(
@@ -101,14 +136,23 @@ object HandoffRouter {
         return NEWS_TASK.containsMatchIn(lower)
     }
 
-    /** A `deep_reasoning` task that the app's own search and fetch can ground. */
+    /**
+     * A task the app's own search and fetch can ground: today's facts, or a
+     * question about a specific published work (summary, plot, author,
+     * recommendation). A book summary matches neither "today" nor "latest",
+     * and without grounding the reasoner answered that it had no reliable
+     * information about the book.
+     */
     fun isLiveLookupTask(task: String): Boolean {
         val text = task.trim()
         if (text.isEmpty()) return false
         val lower = text.lowercase()
         if (CODE.containsMatchIn(lower) || MATH.containsMatchIn(lower)) return false
         if (URL.containsMatchIn(lower)) return true
-        return LIVE.containsMatchIn(lower)
+        if (LIVE.containsMatchIn(lower)) return true
+        if (text.length > WORK_MAX_CHARS) return false
+        if (WORK.containsMatchIn(lower)) return true
+        return TITLED_WORK.findAll(text).any { !TITLED_BAD.containsMatchIn(it.value) }
     }
 
     /**

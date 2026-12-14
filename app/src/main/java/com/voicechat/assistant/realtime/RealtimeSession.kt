@@ -198,6 +198,19 @@ class RealtimeSession(
     private var newsNudgedThisTurn = false
     /** True while a typed turn is being reasoned about, before it is sent. */
     private var preReasoning = false
+    /**
+     * Finished typed answers waiting for the in-flight voice response to end.
+     * A typed turn runs beside voice playback, never through it, but both
+     * answers share one streaming bubble and one transcript, so a typed
+     * answer that finishes first is delivered right after the voice turn.
+     */
+    private val pendingTyped = ArrayDeque<PendingTyped>()
+
+    private data class PendingTyped(
+        val question: String,
+        val answer: ReasoningResult,
+        val config: HandoffConfig,
+    )
     /** Warm reasoning call started from a hard voice transcript. */
     private val speculation = SpeculativeHandoff()
     private var speculativeJob: Job? = null
@@ -669,25 +682,22 @@ class RealtimeSession(
             if (activeTransport == null || activeTransport.state.value != TransportState.CONNECTED) {
                 return Result.failure(IllegalStateException("Session is not connected."))
             }
-            if (responding) {
-                activeTransport.send(SessionPayloads.cancelResponse())
-                finishTurn(partial = true)
-            }
-            if (liveEnabled) {
-                // Typing is an explicit switch to text mode. Voice input must
-                // only start from the sound-wave button, so stop listening
-                // (and AOQ mic publishing) for this turn.
-                applyLiveMode(false)
-            }
-            beginTurn(voice = false)
+            // A typed turn never takes over the voice turn state machine: no
+            // response cancel, no finishTurn, no beginTurn (which mutes the
+            // speaker and resets the voice buffer). Only the microphone
+            // stops — voice input starts only from the sound-wave button —
+            // so a voice answer still playing keeps playing and draining.
+            stopMicOnlyLocked()
             observePhoneConfirmation(userInput)
             cancelSpeculation("typed turn")
-            _state.update {
-                it.copy(
-                    status = LiveStatus.THINKING,
-                    assistantPartial = "",
-                    speechActive = false,
-                )
+            if (!responding) {
+                _state.update {
+                    it.copy(
+                        status = LiveStatus.THINKING,
+                        assistantPartial = "",
+                        speechActive = false,
+                    )
+                }
             }
             PendingHandoff(typedReasoning, config?.apiKey.orEmpty(), transcript.toList())
         }
@@ -729,7 +739,10 @@ class RealtimeSession(
             ).last().text
             val instructions = config?.instructions.orEmpty() + "\n\n" + readMemory() +
                 "\nAnswer the user's latest typed message directly. Use the conversation for context. " +
-                "Do not pretend to operate device tools. When search is available use it for current facts."
+                "Do not pretend to operate device tools. When search is available use it for current facts. " +
+                "For a summary, review, plot or recommendation of a specific book, film, paper or article, " +
+                "base the answer on the fetched material attached above when there is any: do not say you " +
+                "lack reliable information about the work without using it."
             val result = reasonerClient.complete(
                 apiKey = handoffConfig.apiKey,
                 config = handoffConfig.config,
@@ -751,29 +764,68 @@ class RealtimeSession(
         }
         val answer = outcome.getOrElse { error ->
             mutex.withLock {
-                responding = false
-                _state.update { it.copy(handoff = null, status = LiveStatus.IDLE) }
+                _state.update {
+                    it.copy(
+                        handoff = null,
+                        status = if (responding) it.status else LiveStatus.IDLE,
+                    )
+                }
             }
             return Result.failure(error)
         }
         return mutex.withLock {
-            val active = transport ?: return@withLock Result.failure(IllegalStateException("Session is not connected."))
-            rememberTurn("user", userInput)
-            rememberTurn("assistant", answer.answer)
-            if (!active.send(SessionPayloads.typedExchangeContext(userInput, answer.answer))) {
-                AppLog.warn(LogCategory.SESSION, "Could not sync typed exchange to voice session")
-                listener.onError("The typed answer was saved, but could not be added to the current voice session.")
+            val pending = PendingTyped(userInput, answer, handoffConfig.config)
+            if (responding) {
+                // A voice response is still streaming into the one shared
+                // assistant bubble: deliver this typed answer right after it
+                // (finishTurn flushes the queue) instead of cancelling that
+                // response or overwriting its bubble. Playback is untouched.
+                AppLog.info(
+                    LogCategory.SESSION,
+                    "Typed answer finished during a voice response; delivery queued",
+                )
+                pendingTyped.addLast(pending)
+                _state.update { it.copy(handoff = null) }
+            } else {
+                deliverTypedLocked(pending)
             }
-            responding = false
-            listener.onAssistantStart(false)
-            listener.onAssistantFinished(answer.answer, TurnMetrics(
-                ttftMs = -1,
-                totalMs = answer.elapsedMs,
-                usage = answer.usage,
-                costUsd = CostCalculator.cost(answer.usage, handoffConfig.config.priceInputPerMillion, handoffConfig.config.priceOutputPerMillion),
-            ), false)
-            _state.update { it.copy(handoff = null, status = LiveStatus.IDLE) }
             Result.success(Unit)
+        }
+    }
+
+    /**
+     * Save one finished typed exchange and sync it into the voice session for
+     * later voice turns. Callers guarantee no voice response is streaming:
+     * the typed bubble and the voice bubble share one streaming slot.
+     */
+    private fun deliverTypedLocked(pending: PendingTyped) {
+        val answer = pending.answer
+        rememberTurn("user", pending.question)
+        rememberTurn("assistant", answer.answer)
+        val active = transport
+        if (active != null && !active.send(SessionPayloads.typedExchangeContext(pending.question, answer.answer))) {
+            AppLog.warn(LogCategory.SESSION, "Could not sync typed exchange to voice session")
+            listener.onError("The typed answer was saved, but could not be added to the current voice session.")
+        }
+        listener.onAssistantStart(false)
+        listener.onAssistantFinished(answer.answer, TurnMetrics(
+            ttftMs = -1,
+            totalMs = answer.elapsedMs,
+            usage = answer.usage,
+            costUsd = CostCalculator.cost(answer.usage, pending.config.priceInputPerMillion, pending.config.priceOutputPerMillion),
+        ), false)
+        _state.update {
+            it.copy(
+                handoff = null,
+                status = if (liveEnabled) LiveStatus.LISTENING else LiveStatus.IDLE,
+            )
+        }
+    }
+
+    /** Deliver typed answers that finished while a voice response was streaming. */
+    private fun flushPendingTypedLocked() {
+        while (pendingTyped.isNotEmpty() && !responding) {
+            deliverTypedLocked(pendingTyped.removeFirst())
         }
     }
 
@@ -809,6 +861,35 @@ class RealtimeSession(
 
     suspend fun setLiveMode(enabled: Boolean) = mutex.withLock {
         applyLiveMode(enabled)
+    }
+
+    /**
+     * Stop the microphone for a typed turn without touching voice output:
+     * no playback interrupt, no response cancel, no speaker mute. A typed
+     * question is answered by the reasoning model alone, so sending one must
+     * not silence a voice answer that is still playing. Explicitly leaving
+     * live mode ([setLiveMode]) keeps the old interrupt behaviour.
+     */
+    suspend fun stopMicForTypedTurn() = mutex.withLock {
+        stopMicOnlyLocked()
+    }
+
+    /** Mic off, speculation off; playback, the in-flight response and its buffer stay untouched. */
+    private fun stopMicOnlyLocked() {
+        if (!liveEnabled) return
+        liveEnabled = false
+        listener.onUserTranscriptPartial("")
+        cancelSpeculation("typed turn")
+        transport?.setMicEnabled(false)
+        _state.update {
+            it.copy(
+                liveEnabled = false,
+                status = if (responding) it.status else LiveStatus.IDLE,
+                micLevel = 0f,
+                speechActive = false,
+            )
+        }
+        AppLog.info(LogCategory.SESSION, "Microphone stopped for typed turn; playback untouched")
     }
 
     suspend fun interrupt() = mutex.withLock {
@@ -930,6 +1011,10 @@ class RealtimeSession(
 
     private suspend fun stopLocked() {
         cancelRecovery("session stopped")
+        // A typed answer that finished during a voice response must still reach
+        // the chat; deliver it before the transport and transcript go away.
+        responding = false
+        flushPendingTypedLocked()
         closeTransportLocked()
         // An explicit stop ends the conversation: the server context is gone and
         // a later start must not hand old turns back.
@@ -2130,6 +2215,7 @@ class RealtimeSession(
     private fun finishTurn(partial: Boolean) {
         if (!responding && !assistantStarted && buffer.isEmpty()) {
             responding = false
+            flushPendingTypedLocked()
             return
         }
         val metrics = buildMetrics(turnUsage)
@@ -2149,5 +2235,9 @@ class RealtimeSession(
                 handoff = null,
             )
         }
+        // A typed answer that finished while this voice response streamed is
+        // delivered now, after the voice bubble, with playback already ended
+        // by the server response rather than by us.
+        flushPendingTypedLocked()
     }
 }

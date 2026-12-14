@@ -166,6 +166,28 @@ class HandoffRouterTest {
     }
 
     @Test
+    fun `a summary of a specific work is grounded with the app's search`() {
+        assertTrue(HandoffRouter.isLiveLookupTask("Can you summarise the book Dune for me?"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Give me a summary of Pride and Prejudice"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Summarize Dune"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Summarise the novel 'The Left Hand of Darkness'"))
+        assertTrue(HandoffRouter.isLiveLookupTask("What happens at the end of the film Arrival?"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Who wrote Middlemarch?"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Recommend me a book about Roman Britain"))
+        assertTrue(HandoffRouter.isLiveLookupTask("Summarize the paper on diffusion models"))
+    }
+
+    @Test
+    fun `summarising pasted text and writing fiction are not lookups`() {
+        val pasted = "Summarise this chapter: " + "The committee looked at the plan and nodded slowly. ".repeat(12)
+        assertTrue(pasted.length > 400)
+        assertFalse(HandoffRouter.isLiveLookupTask(pasted))
+        assertFalse(HandoffRouter.isLiveLookupTask("Summarize this attached contract for me"))
+        assertFalse(HandoffRouter.isLiveLookupTask("Write a short story about a librarian"))
+        assertFalse(HandoffRouter.isLiveLookupTask("Write a book summary template in Kotlin"))
+    }
+
+    @Test
     fun `reasoning and design tasks are not searched`() {
         assertFalse(HandoffRouter.isLiveLookupTask("Explain the attention mechanism in a transformer."))
         assertFalse(HandoffRouter.isLiveLookupTask("Write a function that downloads arXiv papers."))

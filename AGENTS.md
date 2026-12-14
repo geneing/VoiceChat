@@ -47,9 +47,11 @@ The goal specification lives in `GOAL.md`. Treat it as the product contract.
    assistant and a `speech_started` is the user. Never weaken barge-in to work
    around echo; fix the audio mode instead.
 6. **Voice mode starts only from the sound-wave button.** Sending a typed
-   message while live stops the microphone first (`applyLiveMode(false)`), so
-   text turns never leave a hot mic. Do not start capture from the composer's
-   send action.
+   message while live stops the microphone first
+   (`RealtimeSession.stopMicForTypedTurn`), so text turns never leave a hot
+   mic — but mic-only: a typed turn never interrupts playback, cancels the
+   in-flight voice response or mutes the speaker. Do not start capture from
+   the composer's send action.
 7. **No blocking work on the main thread.** Audio I/O, sockets, Room writes and
    tool execution go through coroutines or dedicated threads.
 8. **Never change turn detection on a live session.** The server rejects
@@ -499,7 +501,12 @@ Escalation has three triggers and one engine:
    `spoken_summary`, and never read `answer` verbatim.
 2. **Typed, direct.** Every typed turn is answered by the configured reasoning
    model, regardless of the handoff heuristic. The answer is displayed directly
-   and the completed exchange is added to the realtime voice context. Native web
+   and the completed exchange is added to the realtime voice context. The
+   typed path never enters the voice turn state machine: it stops the mic
+   only (`stopMicForTypedTurn`), and a typed answer that finishes while a
+   voice response is still streaming is queued and delivered right after that
+   response finishes (`pendingTyped`/`finishTurn`), so typing can neither
+   interrupt playback nor overwrite the voice bubble. Native web
    search is enabled for documented supported models; Qwen 3.8 Flash/Max also
    receive image attachments. Other reasoning models reject image attachments
    with a visible error. Requests for on-device actions need voice tools.
@@ -520,7 +527,11 @@ the same `get_news` digest pipeline (the `provider:section` cache is usually
 already warm from the prefetch), and the call's `function_call_output` is
 `NewsPrompt.toolOutput`, so the realtime model reads dated stories instead of a
 refusal. Any other live task (`HandoffRouter.isLiveLookupTask`: today/latest/
-trending/price/schedule/papers/an explicit URL, minus code and maths) is grounded
+trending/price/schedule/papers/an explicit URL, a summary/plot/author/
+recommendation about a specific book, film, paper or article — a book summary
+is neither "today" nor "latest" and ungrounded drew "no reliable
+information" — minus code and maths, and minus long pasted documents to
+summarise) is grounded
 before the reasoning call: `ToolRegistry.liveReference` runs the app's own search
 and fetches the text of the two most relevant pages, and `HandoffPrompt.messages`
 puts that material in the dossier under "Live material the app fetched just

@@ -183,9 +183,14 @@ object SessionPayloads {
                     "\n\nMandatory web search: when no more specific tool is available, " +
                         "for any request about current or recent " +
                         "facts that are not news—prices, products, people, schedules, " +
-                        "events—call the web_search function before answering. Do not " +
-                        "answer from memory or claim you cannot access live information " +
-                        "without first calling it. Open the most relevant result with " +
+                        "events—and for any summary, review, plot or recommendation of a " +
+                        "specific book, film, paper, article or podcast—call the " +
+                        "web_search function before answering. Do not " +
+                        "answer from memory, and never say you do not have reliable " +
+                        "information about a specific work, or cannot access live " +
+                        "information, without first calling it: search for the work by " +
+                        "its title and author, then summarise what the results actually " +
+                        "say. Open the most relevant result with " +
                         (if (fetchTool) "fetch_url when the answer needs the page itself, not " +
                             "its snippet. " else "the page when the answer needs it, not its snippet. ") +
                         "After the results return, summarize " +
@@ -215,8 +220,11 @@ object SessionPayloads {
                         "multi-step arithmetic or logic, code, derivations, planning, " +
                         "comparing options, or a long document — call deep_reasoning " +
                         "with a self-contained task description before you answer. " +
-                        "For today's facts it is given the app's own live search results " +
-                        "and page text, so its answer is grounded. " +
+                        "For today's facts, and for summaries or recommendations of a " +
+                        "specific book, film, paper or article, it is given the app's own " +
+                        "live search results and page text, so its answer is grounded; " +
+                        "route those there instead of saying you have no reliable " +
+                        "information about the work. " +
                         (if (newsTool) "News, headlines and the market are never its job: " +
                             "call get_news for those. " else "") +
                         "Do not call it for small talk or anything you can answer " +

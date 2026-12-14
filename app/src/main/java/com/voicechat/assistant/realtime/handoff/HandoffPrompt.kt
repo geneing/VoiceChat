@@ -39,7 +39,10 @@ object HandoffPrompt {
         needs information you do not have, say exactly what is missing instead of
         guessing. When the app attached live material, treat it as the only
         source of current facts: use its dates, numbers and links, prefer it over
-        your own memory, and say plainly when it does not cover the task. Use
+        your own memory, and say plainly when it does not cover the task. When
+        the material covers a specific book, film, paper or article, summarise
+        it from the material: do not refuse for lack of reliable information
+        about the work, and say only what the material leaves out. Use
         markdown in the answer; the spoken summary must stay plain text.
 
         Reply exactly in this shape:

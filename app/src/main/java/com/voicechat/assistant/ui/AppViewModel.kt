@@ -449,7 +449,10 @@ class AppViewModel(application: Application) :
             return
         }
         launchInput {
-            session.setLiveMode(false)
+            // Mic off only: a typed turn must not interrupt voice playback or
+            // cancel the response still streaming. The reasoning model answers
+            // this turn on its own; the voice session is only synced afterwards.
+            session.stopMicForTypedTurn()
             VoiceForegroundService.stop(getApplication<Application>())
             val chatId = ensureChatId()
             val prepared = prepareOutgoing(typed, attachments)
