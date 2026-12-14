@@ -987,7 +987,9 @@ $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
 - Composer: `+` (photo / camera / document), expanding text field, send,
   sound-wave button for live mode. Send and sound-wave are separate 42 dp
   targets with a gap; never let IconButton's 48 dp touch target overlap them.
-  Typing and sending stops live mode; capture only starts from the sound wave.
+  Typing and sending does not touch live mode at all (mic, playback and
+  session stay as the user left them); capture starts/stops only from the
+  sound-wave button.
 - A standalone microphone waveform appears while voice mode is on. Tap it
   during a response to interrupt, or use the composer sound-wave button to
   exit voice mode. Below the waveform, the traffic strip shows media
@@ -1035,7 +1037,8 @@ on the emulator with `adb` screenshots.
 - AOQ requires an arm64/armv7 device; the emulator is x86_64.
 - Speech pace is prompt-only: the vendor ignores server-side speed hints and
   the device rejects AudioTrack rate changes, so there is no speed slider.
-- Image turns pause live mode. Camera shots are still images; no video track is published.
+- Camera shots are still images; no video track is published. Like every
+  typed turn, an image turn does not pause or otherwise touch live mode.
 - Cost rates must be entered manually; there is no billing API integration.
 - Deep reasoning needs client tools; with server-side search in agent mode on
   `qwen3.8-omni-flash-realtime` the app falls back to the client `web_search` to

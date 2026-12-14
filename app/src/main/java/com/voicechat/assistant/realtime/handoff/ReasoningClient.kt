@@ -97,6 +97,7 @@ class ReasoningClient(
         apiKey: String,
         config: HandoffConfig,
         rawMessages: List<JsonObject>,
+        sendTools: Boolean = toolsEnabled,
     ): Request = Request.Builder()
         .url(completionsUrl())
         .header("Authorization", "Bearer $apiKey")
@@ -104,7 +105,7 @@ class ReasoningClient(
             HandoffPrompt.requestBodyRaw(
                 config,
                 rawMessages,
-                toolsJson = toolDefinitionsJson.takeIf { toolsEnabled },
+                toolsJson = toolDefinitionsJson.takeIf { sendTools },
             ).toRequestBody("application/json; charset=utf-8".toMediaType()),
         )
         .build()
@@ -203,10 +204,25 @@ class ReasoningClient(
         var totalTokens = 0
         var reasoningTokens = 0
         var toolRounds = 0
+        var sendTools = toolsEnabled
 
         for (roundIndex in 0..MAX_TOOL_ROUNDS) {
-            val parsed = executeRound(apiKey, config, rawMessages, reasoningAll, onProgress)
-                .getOrElse { return@withContext Result.failure(it) }
+            var roundResult = executeRound(apiKey, config, rawMessages, reasoningAll, onProgress, sendTools)
+            if (roundResult.isFailure && sendTools &&
+                isToolRejection(roundResult.exceptionOrNull())
+            ) {
+                // This model rejects the tools parameter outright. Rather than
+                // fail every call on it, retry this call without tools (native
+                // search, where supported, then applies as before).
+                AppLog.warn(
+                    LogCategory.HANDOFF,
+                    "Model rejected tools; retrying without",
+                    "${config.resolvedModel}: ${roundResult.exceptionOrNull()?.message}",
+                )
+                sendTools = false
+                roundResult = executeRound(apiKey, config, rawMessages, reasoningAll, onProgress, sendTools)
+            }
+            val parsed = roundResult.getOrElse { return@withContext Result.failure(it) }
             inputTokens += parsed.inputTokens
             outputTokens += parsed.outputTokens
             totalTokens += parsed.totalTokens
@@ -253,7 +269,7 @@ class ReasoningClient(
                 }
                 is ToolRound -> {
                     val executor = toolExecutor
-                    if (!toolsEnabled || executor == null || roundIndex == MAX_TOOL_ROUNDS) {
+                    if (!sendTools || executor == null || roundIndex == MAX_TOOL_ROUNDS) {
                         return@withContext Result.failure(
                             HandoffException("Deep reasoning asked for tools that are not available."),
                         )
@@ -312,8 +328,9 @@ class ReasoningClient(
         rawMessages: List<JsonObject>,
         reasoningAll: StringBuilder,
         onProgress: (Int) -> Unit,
+        sendTools: Boolean = toolsEnabled,
     ): Result<Round> {
-        val request = requestRaw(apiKey, config, rawMessages)
+        val request = requestRaw(apiKey, config, rawMessages, sendTools)
         val timeoutClient = client.newBuilder()
             .readTimeout(config.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
             .callTimeout(config.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
@@ -449,6 +466,18 @@ class ReasoningClient(
             runCatching { element.jsonObject["message"]?.jsonPrimitive?.contentOrNull }.getOrNull()
         }
         return (message ?: body).take(200)
+    }
+
+    /**
+     * True when the endpoint rejected this round for carrying tools (HTTP 400
+     * naming tools/functions), as opposed to any other bad request. Matches on
+     * the [httpMessage] rendering produced in this file.
+     */
+    private fun isToolRejection(error: Throwable?): Boolean {
+        val message = error?.message ?: return false
+        return message.contains("HTTP 400") &&
+            (message.contains("tool", ignoreCase = true) ||
+                message.contains("function", ignoreCase = true))
     }
 
     private fun httpMessage(code: Int, detail: String): String = when (code) {

@@ -188,6 +188,50 @@ class ReasoningClientRequestTest {
     }
 
     @Test
+    fun `a model rejecting tools is retried once without them`() = runBlocking {
+        val requests = mutableListOf<String>()
+        val finalSse = """
+            data: {"choices":[{"delta":{"content":"## Answer\nAnswered without tools."},"finish_reason":"stop"}]}
+
+            data: [DONE]
+        """.trimIndent()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            val body = buffer.readUtf8()
+            requests.add(body)
+            if (body.contains("\"tools\"")) {
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(400)
+                    .message("Bad Request")
+                    .body("""{"error":{"message":"tools parameter is not supported for this model"}}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(finalSse.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+        }.build()
+        val reasoning = ReasoningClient(
+            client = http,
+            endpoint = "https://reasoning.test/compatible-mode/v1",
+            toolDefinitionsJson = ToolDefinitions.reasoningJson(),
+            toolExecutor = { _, _, _ -> "{}" },
+        )
+        val result = reasoning.answer("test-key", HandoffConfig(), emptyList(), "Summarize the book Dune").getOrThrow()
+        assertEquals(2, requests.size)
+        assertTrue(requests[0].contains("\"tools\""))
+        assertTrue(!requests[1].contains("\"tools\""))
+        assertTrue(result.answer.contains("without tools"))
+    }
+
+    @Test
     fun `an unknown stored model falls back to the default`() {
         val body = Json.parseToJsonElement(
             bodyOf(client.request("test-key", HandoffConfig(model = "qwen-retired"), messages)),

@@ -183,6 +183,8 @@ class HandoffRouterTest {
         assertTrue(pasted.length > 400)
         assertFalse(HandoffRouter.isLiveLookupTask(pasted))
         assertFalse(HandoffRouter.isLiveLookupTask("Summarize this attached contract for me"))
+        assertFalse(HandoffRouter.isLiveLookupTask("Summarize this article"))
+        assertFalse(HandoffRouter.isLiveLookupTask("Summarise the attached essay"))
         assertFalse(HandoffRouter.isLiveLookupTask("Write a short story about a librarian"))
         assertFalse(HandoffRouter.isLiveLookupTask("Write a book summary template in Kotlin"))
     }

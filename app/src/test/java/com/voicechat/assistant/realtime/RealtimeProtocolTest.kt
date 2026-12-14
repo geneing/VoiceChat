@@ -244,6 +244,9 @@ class SessionPayloadsTest {
         assertTrue(json.contains("\"name\":\"web_search\""))
         assertTrue(json.contains("\"name\":\"fetch_url\""))
         assertTrue(json.contains("\"name\":\"get_weather\""))
+        // get_news is not offered to the reasoning model, so its web_search
+        // schema must not point at it.
+        assertTrue(!json.contains("Use get_news for news"))
         assertTrue(!json.contains("\"name\":\"deep_reasoning\""))
         assertTrue(!json.contains("\"name\":\"get_news\""))
         assertTrue(!json.contains("\"name\":\"call_phone\""))

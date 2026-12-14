@@ -126,7 +126,9 @@ object HandoffPrompt {
     /**
      * Body for raw wire messages (tool rounds). [toolsJson] is a JSON array of
      * OpenAI function definitions; when present the app tools supersede the
-     * endpoint's native search, so `enable_search` is left out.
+     * endpoint's native search, so `enable_search` is left out. Production
+     * wiring always sends tools, so the native-search branch below only runs
+     * for executor-less clients and for the tools-rejected retry fallback.
      */
     fun requestBodyRaw(config: HandoffConfig, rawMessages: List<JsonObject>, toolsJson: String? = null): String = buildJsonObject {
         put("model", config.resolvedModel)

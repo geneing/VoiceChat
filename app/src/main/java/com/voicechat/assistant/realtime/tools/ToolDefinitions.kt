@@ -426,7 +426,34 @@ object ToolDefinitions {
             all.filter { element ->
                 (element as? JsonObject)?.get("function")?.let { it as? JsonObject }
                     ?.get("name")?.jsonPrimitive?.content in reasoningToolNames
-            }.forEach { add(it) }
+            }.forEach { element ->
+                // The session schema sends news to get_news, which this subset
+                // deliberately omits; offering a dangling reference would have
+                // the reasoning model refuse news for lack of a tool. Point
+                // news at a dated search instead.
+                val fn = (element as? JsonObject)?.get("function") as? JsonObject
+                if (fn?.get("name")?.jsonPrimitive?.content == "web_search") {
+                    add(buildJsonObject {
+                        put("type", "function")
+                        put("function", buildJsonObject {
+                            put("name", "web_search")
+                            put(
+                                "description",
+                                "Search the public web before answering questions about " +
+                                    "current or recent information — prices, products, people, " +
+                                    "schedules, events, news, and summaries of specific books, " +
+                                    "films, papers and articles. Returns results with title, URL, " +
+                                    "publication date and snippet; do not answer from memory when " +
+                                    "fresh information is requested. For news, put today's date " +
+                                    "in the query and prefer results with a recent published date.",
+                            )
+                            put("parameters", fn.getValue("parameters"))
+                        })
+                    })
+                } else {
+                    add(element)
+                }
+            }
         }.toString()
     }
 

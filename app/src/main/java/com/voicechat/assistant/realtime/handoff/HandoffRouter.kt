@@ -151,7 +151,10 @@ object HandoffRouter {
         if (URL.containsMatchIn(lower)) return true
         if (LIVE.containsMatchIn(lower)) return true
         if (text.length > WORK_MAX_CHARS) return false
-        if (WORK.containsMatchIn(lower)) return true
+        // "Summarize this article" names attached material, not a work to look
+        // up: searching the instruction itself would attach irrelevant hits as
+        // the only source. Same guard as TITLED_WORK below.
+        if (WORK.findAll(lower).any { !TITLED_BAD.containsMatchIn(it.value) }) return true
         return TITLED_WORK.findAll(text).any { !TITLED_BAD.containsMatchIn(it.value) }
     }
 

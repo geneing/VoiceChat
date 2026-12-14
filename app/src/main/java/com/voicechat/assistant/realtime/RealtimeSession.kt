@@ -857,8 +857,10 @@ class RealtimeSession(
     }
 
     suspend fun interrupt() = mutex.withLock {
-        val activeTransport = transport ?: return@withLock
-        activeTransport.interruptPlayback()
+        // A typed turn may be reasoning with no session at all: cancelling it
+        // is local work and must not be gated on a transport existing.
+        val activeTransport = transport
+        activeTransport?.interruptPlayback()
         cancelSpeculation("interrupted")
         if (preReasoning) {
             // Nothing has been sent to the server for this turn yet, so there is
@@ -873,7 +875,7 @@ class RealtimeSession(
             return@withLock
         }
         if (responding) {
-            activeTransport.send(SessionPayloads.cancelResponse())
+            activeTransport?.send(SessionPayloads.cancelResponse())
             finishTurn(partial = true)
         }
         _state.update {
@@ -918,8 +920,6 @@ class RealtimeSession(
         transcript.clear()
         _state.value = SessionUiState()
     }
-
-    fun currentConfig(): SessionConfig? = config
 
     fun dismissError() {
         _state.update {
@@ -975,10 +975,8 @@ class RealtimeSession(
 
     private suspend fun stopLocked() {
         cancelRecovery("session stopped")
-        // A typed answer that finished during a voice response must still reach
-        // the chat; deliver it before the transport and transcript go away.
-        responding = false
-        flushPendingTypedLocked()
+        // closeTransportLocked's finishTurn flushes any queued typed answer
+        // after the voice bubble, preserving the delivery invariant.
         closeTransportLocked()
         // An explicit stop ends the conversation: the server context is gone and
         // a later start must not hand old turns back.
